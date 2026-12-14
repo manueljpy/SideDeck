@@ -52,6 +52,7 @@ DJ_FFI_EXPORT void dj_set_keylock(DjEngine engine, int deck, int enabled);
 DJ_FFI_EXPORT float dj_get_bpm(DjEngine engine, int deck);
 DJ_FFI_EXPORT int dj_get_key(DjEngine engine, int deck);
 DJ_FFI_EXPORT float dj_get_beat_offset(DjEngine engine, int deck);
+DJ_FFI_EXPORT void dj_get_level(DjEngine engine, int deck, float* loudness_db, float* peak_db);
 DJ_FFI_EXPORT void dj_nudge_grid(DjEngine engine, int deck, float seconds);
 
 DJ_FFI_EXPORT void dj_set_loop(DjEngine engine, int deck, int enabled, float bars);

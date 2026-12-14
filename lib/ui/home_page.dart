@@ -287,6 +287,7 @@ class _HomePageState extends State<HomePage> {
                   beatOffset: d.beatOffset,
                   bpm: d.bpm,
                   rate: _djReady.effectiveRate(i),
+                  zoomRate: d.rate,
                   color: accent,
                   loopEnabled: d.loopEnabled,
                   loopStart: d.loopStart,

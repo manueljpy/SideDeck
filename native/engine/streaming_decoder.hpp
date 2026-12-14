@@ -5,6 +5,7 @@
 // On Android, AAC/ALAC-in-M4A uses MediaCodec (see mediacodec_aac.hpp).
 
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "ebur128.h"
 #include "last_error.hpp"
 
 #ifdef __ANDROID__
@@ -462,13 +464,25 @@ struct StreamingDecoder {
 #endif
 };
 
+struct TrackLevel {
+  float loudnessDb = -100.0f;
+  float peakDb = -100.0f;
+};
+
 inline void scanWaveform(StreamingDecoder& dec, int bins, std::vector<float>& waveMin,
-                         std::vector<float>& waveMax) {
+                         std::vector<float>& waveMax, TrackLevel* level = nullptr) {
   waveMin.assign((size_t)std::max(1, bins), 0.0f);
   waveMax.assign((size_t)std::max(1, bins), 0.0f);
   if (dec.totalFrames == 0 || bins < 1) {
     return;
   }
+
+  ebur128_state* loudness = nullptr;
+  if (level && dec.sampleRate > 0) {
+    loudness = ebur128_init(2, (unsigned long)dec.sampleRate, EBUR128_MODE_I);
+  }
+
+  float peak = 0.0f;
   dec.seek(0);
   constexpr uint64_t kBuf = 4096;
   std::vector<float> buf((size_t)kBuf * 2);
@@ -481,10 +495,30 @@ inline void scanWaveform(StreamingDecoder& dec, int bins, std::vector<float>& wa
     for (uint64_t i = 0; i < got; ++i) {
       const int b = (int)std::min((int64_t)bins - 1,
                                     (int64_t)((pos + i) * (uint64_t)bins / dec.totalFrames));
-      const float s = 0.5f * (buf[(size_t)i * 2] + buf[(size_t)i * 2 + 1]);
+      const float l = buf[(size_t)i * 2];
+      const float r = buf[(size_t)i * 2 + 1];
+      const float s = 0.5f * (l + r);
       waveMin[(size_t)b] = std::min(waveMin[(size_t)b], s);
       waveMax[(size_t)b] = std::max(waveMax[(size_t)b], s);
+      peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
+    }
+    if (loudness) {
+      ebur128_add_frames_float(loudness, buf.data(), (size_t)got);
     }
     pos += got;
+  }
+
+  if (level) {
+    if (peak > 0.0f) {
+      level->peakDb = 20.0f * std::log10(peak);
+    }
+    if (loudness) {
+      double lufs = 0.0;
+      if (ebur128_loudness_global(loudness, &lufs) == EBUR128_SUCCESS &&
+          std::isfinite(lufs)) {
+        level->loudnessDb = (float)lufs;
+      }
+      ebur128_destroy(&loudness);
+    }
   }
 }

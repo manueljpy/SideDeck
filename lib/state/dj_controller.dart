@@ -26,6 +26,9 @@ class DeckState {
   bool synced = false;
   double beatOffset = 0;
   double gain = 1;
+  double autoGainDb = 0;
+  double loudnessDb = -100;
+  double peakDb = -100;
   double fader = 1;
   double filter = 0;
   double eqLow = 0;
@@ -206,12 +209,17 @@ class DjController extends ChangeNotifier {
     d.loopEnabled = false;
     d.loopStart = 0;
     d.loopEnd = 0;
+    d.gain = 1;
+    d.autoGainDb = 0;
     final wave = _engine.waveform(deckIndex);
     d.waveMin = wave.min;
     d.waveMax = wave.max;
     _engine.setRate(deckIndex, 1);
     _nudgeBend[deckIndex] = 0;
-    _engine.setGain(deckIndex, d.gain);
+    final level = _engine.level(deckIndex);
+    d.loudnessDb = level.loudnessDb;
+    d.peakDb = level.peakDb;
+    _applyAutoGain(deckIndex);
     _engine.setFader(deckIndex, d.fader);
     _engine.setFilter(deckIndex, d.filter);
     _engine.setEq(deckIndex, d.eqLow, d.eqMid, d.eqHigh);
@@ -307,8 +315,25 @@ class DjController extends ChangeNotifier {
 
   void setGain(int deckIndex, double v) {
     deck(deckIndex).gain = v;
-    _engine.setGain(deckIndex, v);
+    _applyAutoGain(deckIndex);
     notifyListeners();
+  }
+
+  // Integrated loudness (LUFS) → gain; target/clamp match club auto-gain norms.
+  static const _autoGainTargetDb = -12.0;
+  static const _autoGainMinDb = -18.0;
+  static const _autoGainMaxDb = 12.0;
+
+  void _applyAutoGain(int deckIndex) {
+    final d = deck(deckIndex);
+    var db = 0.0;
+    if (d.loaded && d.loudnessDb > -99) {
+      db = (_autoGainTargetDb - d.loudnessDb)
+          .clamp(_autoGainMinDb, _autoGainMaxDb)
+          .toDouble();
+    }
+    d.autoGainDb = db;
+    _engine.setGain(deckIndex, d.gain * math.pow(10, db / 20));
   }
 
   void setFader(int deckIndex, double v) {

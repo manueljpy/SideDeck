@@ -121,6 +121,7 @@ struct Deck {
 
   std::vector<float> waveMin;
   std::vector<float> waveMax;
+  TrackLevel level;
 
   LR4 eqLoL, eqLoR;         // LPF @ 246 Hz
   LR4 eqMidHpL, eqMidHpR;   // HPF @ 246 Hz
@@ -1026,6 +1027,7 @@ int dj_load_with_analysis(DjEngine engine, int deck, const char* path, float bpm
   d.cache.hintEngineFrames(0, (int64_t)sr * 2);
 
   std::vector<float> wmin, wmax;
+  TrackLevel level;
   {
     StreamingDecoder scan;
     if (!scan.open(path)) {
@@ -1035,7 +1037,7 @@ int dj_load_with_analysis(DjEngine engine, int deck, const char* path, float bpm
       }
       return 0;
     }
-    scanWaveform(scan, kWaveformBins, wmin, wmax);
+    scanWaveform(scan, kWaveformBins, wmin, wmax, &level);
   }
 
   d.cache.waitChunk(0, 2500);
@@ -1054,6 +1056,7 @@ int dj_load_with_analysis(DjEngine engine, int deck, const char* path, float bpm
   d.beatOffset = analysis.beatOffsetSec;
   d.waveMin = std::move(wmin);
   d.waveMax = std::move(wmax);
+  d.level = level;
   d.flushStretcher();
   d.resetFilters();
   d.ensureStretcher();
@@ -1119,6 +1122,7 @@ void dj_unload(DjEngine engine, int deck) {
     d.pauseXf = false;
     d.waveMin.clear();
     d.waveMax.clear();
+    d.level = TrackLevel{};
     d.totalFrames = 0;
     d.path.clear();
   }
@@ -1304,6 +1308,20 @@ float dj_get_beat_offset(DjEngine engine, int deck) {
   Deck& d = asEngine(engine)->decks[deck];
   std::lock_guard<std::mutex> lock(d.mutex);
   return d.beatOffset;
+}
+
+void dj_get_level(DjEngine engine, int deck, float* loudness_db, float* peak_db) {
+  if (deck < 0 || deck > 1) {
+    return;
+  }
+  Deck& d = asEngine(engine)->decks[deck];
+  std::lock_guard<std::mutex> lock(d.mutex);
+  if (loudness_db) {
+    *loudness_db = d.level.loudnessDb;
+  }
+  if (peak_db) {
+    *peak_db = d.level.peakDb;
+  }
 }
 
 void dj_nudge_grid(DjEngine engine, int deck, float seconds) {

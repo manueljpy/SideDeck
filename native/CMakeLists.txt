@@ -16,8 +16,10 @@ set(DR_LIBS "${SIDEDECK_ROOT}/third_party/dr_libs")
 set(STRETCH_DIR "${SIDEDECK_ROOT}/third_party/signalsmith-stretch")
 set(LINEAR_DIR "${SIDEDECK_ROOT}/third_party/signalsmith-linear")
 set(QM_DSP_DIR "${SIDEDECK_ROOT}/third_party/qm-dsp")
+set(EBUR128_DIR "${SIDEDECK_ROOT}/third_party/libebur128")
 
 add_subdirectory("${QM_DSP_DIR}" qm-dsp-build)
+add_subdirectory("${EBUR128_DIR}" ebur128-build)
 include("${SIDEDECK_ROOT}/third_party/opus_stack.cmake")
 
 add_library(dj_engine STATIC
@@ -44,9 +46,10 @@ target_include_directories(dj_engine PRIVATE
   "${STRETCH_DIR}"
   "${LINEAR_DIR}/include"
   "${QM_DSP_DIR}"
+  "${EBUR128_DIR}"
 )
 
-target_link_libraries(dj_engine PRIVATE qm_dsp opusfile vorbisfile)
+target_link_libraries(dj_engine PRIVATE qm_dsp ebur128 opusfile vorbisfile)
 
 if(APPLE)
   target_link_libraries(dj_engine PRIVATE
@@ -60,12 +63,13 @@ if(APPLE)
     COMMAND /usr/bin/libtool -static -o "${CMAKE_BINARY_DIR}/libdj_engine_bundle.a"
       $<TARGET_FILE:dj_engine>
       $<TARGET_FILE:qm_dsp>
+      $<TARGET_FILE:ebur128>
       $<TARGET_FILE:opusfile>
       $<TARGET_FILE:opus>
       $<TARGET_FILE:vorbisfile>
       $<TARGET_FILE:vorbis>
       $<TARGET_FILE:ogg>
-    DEPENDS dj_engine qm_dsp opusfile opus vorbisfile vorbis ogg
+    DEPENDS dj_engine qm_dsp ebur128 opusfile opus vorbisfile vorbis ogg
     VERBATIM
   )
   add_custom_target(dj_engine_bundle ALL DEPENDS "${CMAKE_BINARY_DIR}/libdj_engine_bundle.a")

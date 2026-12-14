@@ -31,6 +31,7 @@ typedef _SetXfaderC = Void Function(Pointer<Void>, Float);
 typedef _SetMasterC = Void Function(Pointer<Void>, Float);
 typedef _GetBpmC = Float Function(Pointer<Void>, Int32);
 typedef _GetKeyC = Int32 Function(Pointer<Void>, Int32);
+typedef _GetLevelC = Void Function(Pointer<Void>, Int32, Pointer<Float>, Pointer<Float>);
 typedef _NudgeC = Void Function(Pointer<Void>, Int32, Float);
 typedef _SetLoopC = Void Function(Pointer<Void>, Int32, Int32, Float);
 typedef _BeatJumpC = Void Function(Pointer<Void>, Int32, Int32);
@@ -125,6 +126,10 @@ class NativeEngine {
       .lookupFunction<_GetBpmC, double Function(Pointer<Void>, int)>(
         'dj_get_beat_offset',
       );
+  late final _getLevel = _lib.lookupFunction<
+    _GetLevelC,
+    void Function(Pointer<Void>, int, Pointer<Float>, Pointer<Float>)
+  >('dj_get_level');
   late final _nudgeGrid = _lib
       .lookupFunction<_NudgeC, void Function(Pointer<Void>, int, double)>(
         'dj_nudge_grid',
@@ -244,6 +249,21 @@ class NativeEngine {
   double bpm(int deck) => _getBpm(_handle, deck);
   int key(int deck) => _getKey(_handle, deck);
   double beatOffset(int deck) => _getBeatOffset(_handle, deck);
+
+  ({double loudnessDb, double peakDb}) level(int deck) {
+    final loud = malloc<Float>();
+    final peak = malloc<Float>();
+    try {
+      loud.value = -100;
+      peak.value = -100;
+      _getLevel(_handle, deck, loud, peak);
+      return (loudnessDb: loud.value, peakDb: peak.value);
+    } finally {
+      malloc.free(loud);
+      malloc.free(peak);
+    }
+  }
+
   void nudgeGrid(int deck, double seconds) => _nudgeGrid(_handle, deck, seconds);
   void setLoop(int deck, bool enabled, double bars) =>
       _setLoop(_handle, deck, enabled ? 1 : 0, bars);

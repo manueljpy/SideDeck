@@ -15,7 +15,7 @@ class WaveformPainter extends CustomPainter {
     required this.bpm,
     required this.color,
     required this.peak,
-    this.rate = 1,
+    this.zoomRate = 1,
     this.loopEnabled = false,
     this.loopStart = 0,
     this.loopEnd = 0,
@@ -34,7 +34,7 @@ class WaveformPainter extends CustomPainter {
   final double peak;
   /// Playback rate (file seconds per heard second). Zooms the scrolling
   /// waveform in heard-time so synced decks share a beat grid.
-  final double rate;
+  final double zoomRate;
   final bool loopEnabled;
   final double loopStart;
   final double loopEnd;
@@ -56,9 +56,9 @@ class WaveformPainter extends CustomPainter {
     final waveH = size.height - overviewH;
     final mid = waveTop + waveH / 2;
 
-    final playRate = rate.clamp(0.5, 2.0);
+    final playRate = zoomRate.clamp(0.5, 2.0);
     // Heard-time window (what you hear), mapped back to file seconds.
-    // rate > 1 compresses the wave; rate < 1 stretches it.
+    // zoomRate > 1 compresses the wave; zoomRate < 1 stretches it.
     final halfWin = (zoomWindowSec / 2) * playRate;
     final viewStart = position - halfWin;
     final viewEnd = position + halfWin;
@@ -333,7 +333,7 @@ class WaveformPainter extends CustomPainter {
         oldDelegate.peak != peak ||
         oldDelegate.beatOffset != beatOffset ||
         oldDelegate.bpm != bpm ||
-        oldDelegate.rate != rate ||
+        oldDelegate.zoomRate != zoomRate ||
         oldDelegate.color != color ||
         oldDelegate.loopEnabled != loopEnabled ||
         oldDelegate.loopStart != loopStart ||
@@ -354,6 +354,7 @@ class WaveformView extends StatefulWidget {
     this.beatOffset = 0,
     this.bpm = 0,
     this.rate = 1,
+    this.zoomRate = 1,
     this.loopEnabled = false,
     this.loopStart = 0,
     this.loopEnd = 0,
@@ -369,6 +370,7 @@ class WaveformView extends StatefulWidget {
   final double beatOffset;
   final double bpm;
   final double rate;
+  final double zoomRate;
   final Color color;
   final bool loopEnabled;
   final double loopStart;
@@ -486,7 +488,7 @@ class _WaveformViewState extends State<WaveformView>
             duration: w0.duration,
             beatOffset: w0.beatOffset,
             bpm: w0.bpm,
-            rate: w0.rate,
+            zoomRate: w0.zoomRate,
             color: w0.color,
             peak: _peak,
             loopEnabled: w0.loopEnabled,
@@ -510,7 +512,7 @@ class _WaveformViewState extends State<WaveformView>
             }
             if (w0.onSeek == null) return;
             if ((nx - 0.5).abs() > WaveformPainter.jumpHalf) return;
-            final playRate = w0.rate.clamp(0.5, 2.0);
+            final playRate = w0.zoomRate.clamp(0.5, 2.0);
             final heard = (nx - 0.5) * WaveformView.zoom;
             final t = shown + heard * playRate;
             w0.onSeek!(t.clamp(0.0, w0.duration).toDouble());

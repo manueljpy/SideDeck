@@ -28,6 +28,7 @@ __attribute__((used)) static void* const kDjFfiKeep[] = {
     (void*)&dj_get_bpm,
     (void*)&dj_get_key,
     (void*)&dj_get_beat_offset,
+    (void*)&dj_get_level,
     (void*)&dj_nudge_grid,
     (void*)&dj_set_loop,
     (void*)&dj_loop_start,
