@@ -1,0 +1,2 @@
+- Auto gain from integrated loudness (always on)
+- Fix waveform size when nudging tempo
