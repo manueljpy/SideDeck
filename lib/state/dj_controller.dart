@@ -69,6 +69,23 @@ class DjController extends ChangeNotifier {
 
   DeckState deck(int i) => i == 0 ? deckA : deckB;
 
+  /// Loads requested per deck and not finished yet (queued or running).
+  final List<int> _pendingLoads = [0, 0];
+
+  /// Tail of the load queue. Loads run one at a time, in the order asked for,
+  /// so the last track picked for a deck is the one that stays on it.
+  Future<void> _loadQueue = Future<void>.value();
+
+  /// True while a load for [deckIndex] is queued or decoding. The deck's
+  /// transport is locked meanwhile: the engine will reopen its cache.
+  bool isLoading(int deckIndex) => _pendingLoads[deckIndex] > 0;
+
+  Future<bool> _queueLoad(Future<bool> Function() load) {
+    final result = _loadQueue.then((_) => load());
+    _loadQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   void clearError() {
     engineError = null;
     notifyListeners();
@@ -152,7 +169,36 @@ class DjController extends ChangeNotifier {
     if (dirty) notifyListeners();
   }
 
+  /// Loads [path] onto [deckIndex]. The decode runs off the UI thread; the
+  /// returned future completes once the deck holds the new track (true) or
+  /// the load failed (false, with [engineError] set).
   Future<bool> loadFile(
+    int deckIndex,
+    String path, {
+    String? title,
+    String? artist,
+  }) async {
+    _pendingLoads[deckIndex]++;
+    try {
+      return await _queueLoad(
+        () => _loadNow(deckIndex, path, title: title, artist: artist),
+      );
+    } catch (e) {
+      // _loadNow clears these itself on every path it returns from; an
+      // exception (e.g. from the load isolate) must not leave the library
+      // stuck showing "Loading…".
+      loadingDeck = null;
+      loadingTitle = null;
+      loadingPath = null;
+      engineError = 'Could not load ${title ?? path.split(RegExp(r'[\\/]')).last} - $e';
+      notifyListeners();
+      return false;
+    } finally {
+      _pendingLoads[deckIndex]--;
+    }
+  }
+
+  Future<bool> _loadNow(
     int deckIndex,
     String path, {
     String? title,
@@ -162,7 +208,6 @@ class DjController extends ChangeNotifier {
     loadingTitle = title ?? path.split(RegExp(r'[\\/]')).last;
     loadingPath = path;
     notifyListeners();
-    await Future<void>.delayed(const Duration(milliseconds: 16));
 
     TrackAnalysis? cached;
     try {
@@ -174,7 +219,7 @@ class DjController extends ChangeNotifier {
       );
     } catch (_) {}
 
-    final ok = _engine.load(
+    final result = await _engine.loadOffUi(
       deckIndex,
       path,
       bpm: cached?.bpm,
@@ -182,12 +227,12 @@ class DjController extends ChangeNotifier {
       beatOffset: cached?.beatOffset,
     );
     final d = deck(deckIndex);
-    if (!ok) {
+    if (!result.ok) {
       loadingDeck = null;
       loadingTitle = null;
       loadingPath = null;
       final name = title ?? path.split(RegExp(r'[\\/]')).last;
-      final detail = _engine.lastError();
+      final detail = result.error;
       engineError = detail.isNotEmpty
           ? 'Could not load $name - $detail'
           : 'Could not decode $name (need MP3, WAV, FLAC, Opus, Ogg Vorbis, or AAC M4A).';
@@ -263,7 +308,9 @@ class DjController extends ChangeNotifier {
   }) async {
     for (var i = 0; i < 2; i++) {
       final d = deck(i);
-      if (d.path != path) continue;
+      // A deck mid-load is about to drop this track; reloading it would queue
+      // behind the new one and put the old track back.
+      if (d.path != path || isLoading(i)) continue;
       await loadFile(
         i,
         path,
@@ -275,7 +322,7 @@ class DjController extends ChangeNotifier {
 
   void playPause(int deckIndex) {
     final d = deck(deckIndex);
-    if (!d.loaded) return;
+    if (!d.loaded || isLoading(deckIndex)) return;
     final next = !d.playing;
     _engine.play(deckIndex, next);
     d.playing = next;
@@ -286,7 +333,7 @@ class DjController extends ChangeNotifier {
   /// integer beat jumps keep relative phase.
   void seek(int deckIndex, double seconds) {
     final d = deck(deckIndex);
-    if (!d.loaded) return;
+    if (!d.loaded || isLoading(deckIndex)) return;
 
     final target = seconds.clamp(0.0, math.max(0.0, d.duration)).toDouble();
     if (d.bpm > 1) {
@@ -305,7 +352,7 @@ class DjController extends ChangeNotifier {
   /// Absolute seek (overview scrub / pause nudge). Ignores beat-jump mode.
   void seekTo(int deckIndex, double seconds) {
     final d = deck(deckIndex);
-    if (!d.loaded) return;
+    if (!d.loaded || isLoading(deckIndex)) return;
     final target = seconds.clamp(0.0, math.max(0.0, d.duration)).toDouble();
     _engine.seek(deckIndex, target);
     d.position = target;
@@ -409,7 +456,7 @@ class DjController extends ChangeNotifier {
   /// While paused, the same buttons jog the playhead so you can cue visually.
   void startNudge(int deckIndex, {required bool faster}) {
     final d = deck(deckIndex);
-    if (!d.loaded) return;
+    if (!d.loaded || isLoading(deckIndex)) return;
     _nudgeHold[deckIndex]?.cancel();
     if (d.playing) {
       _nudgeBend[deckIndex] = faster ? 0.08 : -0.08;
@@ -439,7 +486,7 @@ class DjController extends ChangeNotifier {
 
   void _jogPaused(int deckIndex, {required bool faster}) {
     final d = deck(deckIndex);
-    if (!d.loaded || d.playing) return;
+    if (!d.loaded || d.playing || isLoading(deckIndex)) return;
     const step = 0.04; // 40 ms — visible on the 8 s zoom window, still fine
     final t = (d.position + (faster ? step : -step))
         .clamp(0.0, math.max(0.0, d.duration))
@@ -450,6 +497,7 @@ class DjController extends ChangeNotifier {
   }
 
   void setLoop(int deckIndex, bool enabled, [double? bars]) {
+    if (isLoading(deckIndex)) return;
     final d = deck(deckIndex);
     if (bars != null) d.loopBars = bars.clamp(0.25, 8.0);
     d.loopEnabled = enabled;
@@ -491,6 +539,7 @@ class DjController extends ChangeNotifier {
   }
 
   void beatJump(int deckIndex, int beats) {
+    if (!deck(deckIndex).loaded || isLoading(deckIndex)) return;
     _engine.beatJump(deckIndex, beats);
     deck(deckIndex).position = _engine.position(deckIndex);
     _readLoop(deckIndex);
@@ -530,6 +579,7 @@ class DjController extends ChangeNotifier {
   }
 
   void nudgeGrid(int deckIndex, double seconds) {
+    if (isLoading(deckIndex)) return;
     _engine.nudgeGrid(deckIndex, seconds);
     final d = deck(deckIndex);
     d.beatOffset = _engine.beatOffset(deckIndex);
@@ -632,7 +682,8 @@ class DjController extends ChangeNotifier {
     _nudgeHold[0]?.cancel();
     _nudgeHold[1]?.cancel();
     UsbOutput.stopPlayback();
-    _engine.dispose();
+    // A load may still be decoding on another isolate with the engine handle.
+    _loadQueue.whenComplete(_engine.dispose);
     super.dispose();
   }
 }

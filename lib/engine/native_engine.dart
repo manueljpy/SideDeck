@@ -1,4 +1,5 @@
 import 'dart:ffi';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -10,7 +11,6 @@ typedef _StartC = Int32 Function(Pointer<Void>);
 typedef _StopC = Void Function(Pointer<Void>);
 typedef _SetModeC = Int32 Function(Pointer<Void>, Int32);
 typedef _GetIntC = Int32 Function(Pointer<Void>);
-typedef _LoadC = Int32 Function(Pointer<Void>, Int32, Pointer<Utf8>);
 typedef _LastErrorC = Pointer<Utf8> Function();
 typedef _LoadAnalyzedC = Int32 Function(
   Pointer<Void>,
@@ -44,6 +44,64 @@ typedef _WaveCopyC = Int32 Function(
   Int32,
 );
 
+/// Outcome of a deck load. [error] is the engine's reason when [ok] is false
+/// (empty if it gave none). It is read on the thread that ran the load,
+/// because the engine keeps its last error per thread.
+typedef LoadResult = ({bool ok, String error});
+
+LoadResult _loadDeckFile(
+  DynamicLibrary lib,
+  int handleAddress,
+  int deck,
+  String path,
+  double bpm,
+  int key,
+  double beatOffset,
+) {
+  final handle = Pointer<Void>.fromAddress(handleAddress);
+  final p = path.toNativeUtf8();
+  try {
+    final load = lib.lookupFunction<
+      _LoadAnalyzedC,
+      int Function(Pointer<Void>, int, Pointer<Utf8>, double, int, double)
+    >('dj_load_with_analysis');
+    // bpm 0 makes the engine analyze the file, as dj_load does.
+    if (load(handle, deck, p, bpm, key, beatOffset) == 1) {
+      return (ok: true, error: '');
+    }
+    final lastError = lib.lookupFunction<_LastErrorC, Pointer<Utf8> Function()>(
+      'dj_last_error',
+    );
+    final err = lastError();
+    return (ok: false, error: err == nullptr ? '' : err.toDartString());
+  } finally {
+    malloc.free(p);
+  }
+}
+
+// Top level so the closure captures only sendable values, never a
+// NativeEngine (its DynamicLibrary and Pointers cannot cross isolates).
+Future<LoadResult> _loadOnIsolate(
+  int handleAddress,
+  int deck,
+  String path,
+  double bpm,
+  int key,
+  double beatOffset,
+) =>
+    Isolate.run(
+      () => _loadDeckFile(
+        openDjEngine(),
+        handleAddress,
+        deck,
+        path,
+        bpm,
+        key,
+        beatOffset,
+      ),
+      debugName: 'deck-load',
+    );
+
 class NativeEngine {
   NativeEngine._(this._lib, this._handle);
 
@@ -67,16 +125,6 @@ class NativeEngine {
   late final _getChannels = _lib.lookupFunction<_GetIntC, int Function(Pointer<Void>)>(
     'dj_get_output_channels',
   );
-  late final _load = _lib
-      .lookupFunction<_LoadC, int Function(Pointer<Void>, int, Pointer<Utf8>)>(
-        'dj_load',
-      );
-  late final _lastError = _lib
-      .lookupFunction<_LastErrorC, Pointer<Utf8> Function()>('dj_last_error');
-  late final _loadAnalyzed = _lib.lookupFunction<
-    _LoadAnalyzedC,
-    int Function(Pointer<Void>, int, Pointer<Utf8>, double, int, double)
-  >('dj_load_with_analysis');
   late final _unload = _lib
       .lookupFunction<_UnloadC, void Function(Pointer<Void>, int)>('dj_unload');
   late final _play = _lib
@@ -199,37 +247,28 @@ class NativeEngine {
   int get outputChannels => _getChannels(_handle);
   int get nativeHandle => _handle.address;
 
-  bool load(
+  /// Loads on a background isolate, so the UI keeps drawing while the file is
+  /// decoded (and analyzed, when [bpm] is null). The engine is shared memory:
+  /// only the handle's address crosses the isolate boundary.
+  ///
+  /// The deck keeps its old track until the decode is done. Do not touch its
+  /// transport meanwhile: the switch reopens the cache underneath it.
+  Future<LoadResult> loadOffUi(
     int deck,
     String path, {
     double? bpm,
     int? key,
     double? beatOffset,
-  }) {
-    final p = path.toNativeUtf8();
+  }) async {
+    final address = _handle.address;
+    final b = bpm ?? 0;
+    final k = key ?? -1;
+    final offset = beatOffset ?? 0;
     try {
-      if (bpm != null && bpm > 1) {
-        return _loadAnalyzed(
-              _handle,
-              deck,
-              p,
-              bpm,
-              key ?? -1,
-              beatOffset ?? 0,
-            ) ==
-            1;
-      }
-      return _load(_handle, deck, p) == 1;
-    } finally {
-      malloc.free(p);
+      return await _loadOnIsolate(address, deck, path, b, k, offset);
+    } on IsolateSpawnException {
+      return _loadDeckFile(_lib, address, deck, path, b, k, offset);
     }
-  }
-
-  /// Reason for the last failed [load], or empty if none / success.
-  String lastError() {
-    final ptr = _lastError();
-    if (ptr == nullptr) return '';
-    return ptr.toDartString();
   }
 
   void unload(int deck) => _unload(_handle, deck);
