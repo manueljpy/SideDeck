@@ -587,7 +587,7 @@ class DjController extends ChangeNotifier {
     _persistAnalysis(d);
   }
 
-  /// Shift the painted grid. Negative = earlier (yellow moves left).
+  /// Shift the painted grid. Negative = earlier (the grid moves left).
   void shiftGridBeats(int deckIndex, int beats) {
     final d = deck(deckIndex);
     if (!d.loaded || d.bpm <= 1) return;
