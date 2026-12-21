@@ -431,6 +431,11 @@ struct Engine : public oboe::AudioStreamDataCallback,
 struct Engine {
 #endif
   std::mutex streamMutex;
+  // Held while a deck's cache is reopened, by a load (worker thread) or a
+  // sample-rate change (UI thread, or Oboe's error thread on a reroute). Keep
+  // decoding out of it: a rate change waiting here is silence on both decks.
+  // Taken after streamMutex, before Deck::mutex; never on the audio thread.
+  std::mutex cacheOpenMutex;
 #ifdef __ANDROID__
   std::shared_ptr<oboe::AudioStream> stream;
 #elif defined(__APPLE__)
@@ -479,6 +484,7 @@ struct Engine {
   }
 
   void applyLoadedDeckSampleRate(int newSr) {
+    std::lock_guard<std::mutex> opening(cacheOpenMutex);
     for (auto& d : decks) {
       std::string path;
       double playhead = 0;
@@ -987,8 +993,9 @@ int dj_load_with_analysis(DjEngine engine, int deck, const char* path, float bpm
     return 0;
   }
   auto* e = asEngine(engine);
-  const int sr = e->engineSampleRate.load();
 
+  // Slow part first, before touching the deck: the old track stays playable,
+  // and survives if this file turns out to be unreadable.
   AnalysisResult analysis;
   if (bpm > 1.0f) {
     analysis.bpm = bpm;
@@ -1008,6 +1015,23 @@ int dj_load_with_analysis(DjEngine engine, int deck, const char* path, float bpm
                      tags.key);
   }
 
+  std::vector<float> wmin, wmax;
+  TrackLevel level;
+  {
+    StreamingDecoder scan;
+    if (!scan.open(path)) {
+      if (djGetLastError()[0] == '\0') {
+        djSetLastError("Couldn't open this file for playback.");
+      }
+      return 0;
+    }
+    scanWaveform(scan, kWaveformBins, wmin, wmax, &level);
+  }
+
+  std::lock_guard<std::mutex> opening(e->cacheOpenMutex);
+  // Read under the lock, so a rate change either is seen here or runs after
+  // us and converts the new track.
+  const int sr = e->engineSampleRate.load();
   Deck& d = e->decks[deck];
   {
     std::lock_guard<std::mutex> lock(d.mutex);
@@ -1025,21 +1049,6 @@ int dj_load_with_analysis(DjEngine engine, int deck, const char* path, float bpm
     return 0;
   }
   d.cache.hintEngineFrames(0, (int64_t)sr * 2);
-
-  std::vector<float> wmin, wmax;
-  TrackLevel level;
-  {
-    StreamingDecoder scan;
-    if (!scan.open(path)) {
-      d.cache.stop();
-      if (djGetLastError()[0] == '\0') {
-        djSetLastError("Couldn't open this file for playback.");
-      }
-      return 0;
-    }
-    scanWaveform(scan, kWaveformBins, wmin, wmax, &level);
-  }
-
   d.cache.waitChunk(0, 2500);
 
   std::lock_guard<std::mutex> lock(d.mutex);
@@ -1111,7 +1120,9 @@ void dj_unload(DjEngine engine, int deck) {
   if (deck < 0 || deck > 1) {
     return;
   }
-  Deck& d = asEngine(engine)->decks[deck];
+  auto* e = asEngine(engine);
+  std::lock_guard<std::mutex> opening(e->cacheOpenMutex);
+  Deck& d = e->decks[deck];
   {
     std::lock_guard<std::mutex> lock(d.mutex);
     d.loaded = false;
