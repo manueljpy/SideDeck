@@ -99,8 +99,8 @@ class WaveformPainter extends CustomPainter {
       if (t1 <= 0 || t0 >= duration) continue;
       final loHi = _minMaxInRange(t0.clamp(0.0, duration), t1.clamp(0.0, duration), n, duration);
       final amp = math.max(loHi.$1.abs(), loHi.$2.abs()) / peak;
-      final yHi = mid - (loHi.$2.abs() / peak) * (waveH * 0.48);
-      final yLo = mid + (loHi.$1.abs() / peak) * (waveH * 0.48);
+      final yHi = mid - (loHi.$2.abs() / peak) * (waveH * _waveReach);
+      final yLo = mid + (loHi.$1.abs() / peak) * (waveH * _waveReach);
       final h = (yLo - yHi).clamp(1.0, waveH);
       canvas.drawRect(
         Rect.fromLTWH(px, yHi, 1.05, h),
@@ -131,12 +131,16 @@ class WaveformPainter extends CustomPainter {
         final idx = ((t - beatOffset) / beatSec).round();
         final phrase = idx % 32 == 0; // 8 bars
         final bar = idx % 4 == 0;
-        final paint = Paint()
-          ..strokeWidth = phrase ? 2.0 : (bar ? 1.4 : 1.0)
-          ..color = phrase
-              ? const Color(0xFFFFF3B0).withValues(alpha: 0.72)
-              : Colors.white.withValues(alpha: bar ? 0.42 : 0.20);
-        canvas.drawLine(Offset(xForTime(t), waveTop), Offset(xForTime(t), size.height), paint);
+        // Thin, so a beat can be lined up with the start of a kick by eye.
+        final width = phrase ? 1.2 : (bar ? 0.9 : 0.6);
+        final x = xForTime(t);
+        canvas.drawLine(
+          Offset(x, waveTop),
+          Offset(x, size.height),
+          Paint()
+            ..strokeWidth = width
+            ..color = phrase ? _phraseLine : (bar ? _barLine : _beatLine),
+        );
       }
     }
 
@@ -158,6 +162,12 @@ class WaveformPainter extends CustomPainter {
 
   static const overviewH = 16.0;
   static const _playhead = Color(0xFFF4F7FB);
+  // Peak height each side of center. Short of the edge, so the grid lines
+  // always show above and below the wave, however loud the track.
+  static const _waveReach = 0.40;
+  static const _beatLine = Color(0x80FFFFFF); // 50% white
+  static const _barLine = Colors.white;
+  static const _phraseLine = Color(0xFFFF1744);
 
   void _drawPlayhead(
     Canvas canvas, {
