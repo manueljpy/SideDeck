@@ -87,34 +87,43 @@ inline void xfaderGains(float x, float& gainA, float& gainB) {
 }
 
 // What the listener currently hears of a deck's controls, on its way to
-// whatever they were last set to. Guarded by Deck::mutex, like the targets.
+// whatever they were last set to. Guarded by Deck::mutex; the targets are not.
 struct DeckFx {
   Glide volume, low, mid, high;
   SweepFilter filter;
 };
 
+// The audio thread skips a deck whose mutex is taken, which is a gap in the
+// sound. So what the UI sets while mixing or reads on every tick is atomic and
+// must not take the mutex. The plain fields are guarded by it.
 struct Deck {
   std::mutex mutex;
+
+  // Mixer controls: set by the UI, read by the audio thread.
+  std::atomic<float> gain{1.0f};
+  std::atomic<float> fader{1.0f};
+  std::atomic<float> rate{1.0f};
+  std::atomic<float> filter{0.0f}; // -1 HPF .. 0 flat .. +1 LPF
+  std::atomic<float> eqLowG{1.0f}, eqMidG{1.0f}, eqHighG{1.0f};
+
+  // Written with the mutex held, read by the UI without it.
+  std::atomic<double> positionSec{0.0}; // see publishPosition
+  std::atomic<bool> playing{false};
+  std::atomic<double> loopStart{0.0};
+  std::atomic<double> loopEnd{0.0};
+
   ChunkCache cache;
   std::string path;
   int64_t totalFrames = 0;
   int sampleRate = 48000;
   int channels = 2;
   double playhead = 0.0; // audible file position in frames (fractional)
-  bool playing = false;
   bool loaded = false;
-  float gain = 1.0f;
-  float fader = 1.0f;
-  float rate = 1.0f;
   bool keylock = true;
-  float filter = 0.0f; // -1 HPF .. 0 flat .. +1 LPF
-  float eqLowG = 1, eqMidG = 1, eqHighG = 1;
   double cuePoint = 0.0;
   double hotcues[kHotCues] = {-1, -1, -1, -1};
   bool loopEnabled = false;
   float loopBars = 1.0f;
-  double loopStart = 0.0;
-  double loopEnd = 0.0;
 
   float bpm = 120.0f;
   int key = -1;
@@ -307,8 +316,12 @@ struct Deck {
     fx.filter.clearState();
   }
 
+  // Call once a new playhead is final: rendering moves it back and forth.
+  void publishPosition() { positionSec.store(playhead / (double)std::max(1, sampleRate)); }
+
   void applyJump(double newPlayhead) {
     playhead = newPlayhead;
+    publishPosition();
     if (pendingLoopShift.exchange(false)) {
       shiftLoop(pendingLoopDelta.load());
     }
@@ -544,6 +557,7 @@ struct Engine {
         std::lock_guard<std::mutex> dl(d.mutex);
         d.playhead = playhead * scale;
         d.sampleRate = newSr;
+        d.publishPosition();
         d.totalFrames = d.cache.engineFrames();
         d.flushStretcher();
         d.stretcherReady = false;
@@ -717,8 +731,9 @@ struct Engine {
       renderPlay(d, d.jumpXfL.data(), d.jumpXfR.data(), frames, false);
       d.fx = before;
       d.applyJump((double)jumpTo);
-      d.playing = true; // old pass can hit EOF and clear this
-      renderPlay(d, left, right, frames, true);
+      if (renderPlay(d, left, right, frames, true)) {
+        d.playing = false;
+      }
       const float denom = (float)std::max(1, frames - 1);
       for (int i = 0; i < frames; ++i) {
         const float t = (float)i / denom;
@@ -740,7 +755,9 @@ struct Engine {
       }
       if (d.playing) {
         d.pauseXf = false;
-        renderPlay(d, left, right, frames, true);
+        if (renderPlay(d, left, right, frames, true)) {
+          d.playing = false;
+        }
       } else if (!d.pauseXf) {
         // Fade out a peeked buffer; restore playhead so pause does not crawl.
         const double ph = d.playhead;
@@ -758,9 +775,12 @@ struct Engine {
       }
     }
 
+    d.publishPosition();
+
+    const bool playing = d.playing;
     const float step = 1.0f / 256.0f;
     for (int i = 0; i < frames; ++i) {
-      if (d.playing) {
+      if (playing) {
         d.gate = std::min(1.0f, d.gate + step);
       } else {
         d.gate = std::max(0.0f, d.gate - step);
@@ -770,7 +790,8 @@ struct Engine {
     }
   }
 
-  void renderPlay(Deck& d, float* left, float* right, int frames, bool allowLoopWrap) {
+  // Returns true once the end of the track is reached.
+  bool renderPlay(Deck& d, float* left, float* right, int frames, bool allowLoopWrap) {
     const int totalFrames = (int)d.totalFrames;
     const float rate = d.rate;
     // Stay on the stretcher for the whole time keylock is on, including at
@@ -785,11 +806,10 @@ struct Engine {
         d.primeStretcher(rate);
       }
       if (d.playhead >= totalFrames - 1) {
-        d.playing = false;
         d.playhead = (double)std::max(0, totalFrames - 1);
         std::fill(left, left + frames, 0.0f);
         std::fill(right, right + frames, 0.0f);
-        return;
+        return true;
       }
 
       d.stretchInAccum += (double)frames * (double)rate;
@@ -821,12 +841,12 @@ struct Engine {
           d.playhead = a + rel;
         }
       }
-      if (d.playhead >= totalFrames - 1) {
-        d.playing = false;
+      const bool ended = d.playhead >= totalFrames - 1;
+      if (ended) {
         d.playhead = (double)std::max(0, totalFrames - 1);
       }
       d.hintHot();
-      return;
+      return ended;
     }
 
     d.stretchPrimed = false;
@@ -834,11 +854,12 @@ struct Engine {
     // Keylock off: classic resample (pitch follows tempo).
     d.playhead = d.readLooped(d.playhead, (double)rate, left, right, frames, allowLoopWrap);
     d.applyFx(left, right, frames);
-    if (!d.loopEnabled && d.playhead >= totalFrames - 1) {
-      d.playing = false;
+    const bool ended = !d.loopEnabled && d.playhead >= totalFrames - 1;
+    if (ended) {
       d.playhead = (double)std::max(0, totalFrames - 1);
     }
     d.hintHot();
+    return ended;
   }
 
   void renderInterleaved(float* out, int frames, int channels) {
@@ -1099,6 +1120,7 @@ int dj_load_with_analysis(DjEngine engine, int deck, const char* path, float bpm
   d.channels = 2;
   d.totalFrames = d.cache.engineFrames();
   d.playhead = 0;
+  d.publishPosition();
   d.cuePoint = 0;
   d.playing = false;
   d.loaded = d.totalFrames > 1;
@@ -1232,8 +1254,7 @@ double dj_position(DjEngine engine, int deck) {
     return 0;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  return d.playhead / (double)std::max(1, d.sampleRate);
+  return d.positionSec.load();
 }
 
 double dj_duration(DjEngine engine, int deck) {
@@ -1251,8 +1272,7 @@ int dj_playing(DjEngine engine, int deck) {
     return 0;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  return d.playing ? 1 : 0;
+  return d.playing.load() ? 1 : 0;
 }
 
 int dj_loaded(DjEngine engine, int deck) {
@@ -1269,8 +1289,7 @@ void dj_set_gain(DjEngine engine, int deck, float linear) {
     return;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  d.gain = std::max(0.0f, linear);
+  d.gain.store(std::max(0.0f, linear));
 }
 
 void dj_set_eq(DjEngine engine, int deck, float low_db, float mid_db, float high_db) {
@@ -1278,10 +1297,9 @@ void dj_set_eq(DjEngine engine, int deck, float low_db, float mid_db, float high
     return;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  d.eqLowG = eqBandGain(low_db);
-  d.eqMidG = eqBandGain(mid_db);
-  d.eqHighG = eqBandGain(high_db);
+  d.eqLowG.store(eqBandGain(low_db));
+  d.eqMidG.store(eqBandGain(mid_db));
+  d.eqHighG.store(eqBandGain(high_db));
 }
 
 void dj_set_filter(DjEngine engine, int deck, float amount) {
@@ -1289,8 +1307,7 @@ void dj_set_filter(DjEngine engine, int deck, float amount) {
     return;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  d.filter = std::max(-1.0f, std::min(1.0f, amount));
+  d.filter.store(std::max(-1.0f, std::min(1.0f, amount)));
 }
 
 void dj_set_fader(DjEngine engine, int deck, float linear) {
@@ -1298,8 +1315,7 @@ void dj_set_fader(DjEngine engine, int deck, float linear) {
     return;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  d.fader = clamp01(linear);
+  d.fader.store(clamp01(linear));
 }
 
 void dj_set_xfader(DjEngine engine, float x) {
@@ -1315,8 +1331,7 @@ void dj_set_rate(DjEngine engine, int deck, float rate) {
     return;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  d.rate = std::max(0.5f, std::min(2.0f, rate));
+  d.rate.store(std::max(0.5f, std::min(2.0f, rate)));
 }
 
 void dj_set_keylock(DjEngine engine, int deck, int enabled) {
@@ -1407,8 +1422,7 @@ double dj_loop_start(DjEngine engine, int deck) {
     return 0;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  return d.loopStart;
+  return d.loopStart.load();
 }
 
 double dj_loop_end(DjEngine engine, int deck) {
@@ -1416,8 +1430,7 @@ double dj_loop_end(DjEngine engine, int deck) {
     return 0;
   }
   Deck& d = asEngine(engine)->decks[deck];
-  std::lock_guard<std::mutex> lock(d.mutex);
-  return d.loopEnd;
+  return d.loopEnd.load();
 }
 
 void dj_set_hotcue(DjEngine engine, int deck, int index, double seconds) {
