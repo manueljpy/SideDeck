@@ -18,7 +18,13 @@ class DeckState {
   double loopBars = 1;
   double loopStart = 0;
   double loopEnd = 0;
-  double position = 0;
+
+  /// Playhead in seconds. Moves 20 times a second while playing, so it has its
+  /// own listeners and [DjController] does not notify for it.
+  final ValueNotifier<double> positionNotifier = ValueNotifier(0);
+  double get position => positionNotifier.value;
+  set position(double v) => positionNotifier.value = v;
+
   double duration = 0;
   double bpm = 0;
   int key = -1;
@@ -159,12 +165,13 @@ class DjController extends ChangeNotifier {
     for (var i = 0; i < 2; i++) {
       final d = deck(i);
       if (!d.loaded || !d.playing) continue;
+      final before = (d.playing, d.loopStart, d.loopEnd);
       d.position = _engine.position(i);
       d.playing = _engine.isPlaying(i);
       if (d.loopEnabled) {
         _readLoop(i);
       }
-      dirty = true;
+      if (before != (d.playing, d.loopStart, d.loopEnd)) dirty = true;
     }
     if (dirty) notifyListeners();
   }
@@ -268,6 +275,10 @@ class DjController extends ChangeNotifier {
     _engine.setFader(deckIndex, d.fader);
     _engine.setFilter(deckIndex, d.filter);
     _engine.setEq(deckIndex, d.eqLow, d.eqMid, d.eqHigh);
+
+    // The playhead has already moved to 0; show the new track with it, not
+    // after the save below.
+    notifyListeners();
 
     if (cached == null) {
       try {

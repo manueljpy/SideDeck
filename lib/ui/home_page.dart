@@ -7,6 +7,7 @@ import 'package:sidedeck/state/library_controller.dart';
 import 'package:sidedeck/theme/sidedeck_theme.dart';
 import 'package:sidedeck/ui/library_drawer.dart';
 import 'package:sidedeck/ui/mixer_strip.dart';
+import 'package:sidedeck/ui/select_builder.dart';
 import 'package:sidedeck/ui/settings_page.dart';
 import 'package:sidedeck/ui/waveform.dart';
 
@@ -198,10 +199,10 @@ class _HomePageState extends State<HomePage> {
     }
 
     final dj = _djReady;
-    final library = _library!;
-    return AnimatedBuilder(
-      animation: Listenable.merge([dj, library]),
-      builder: (context, _) {
+    return SelectBuilder(
+      listenable: dj,
+      select: () => dj.externalMixer,
+      builder: (context, externalMixer) {
         return Scaffold(
           // Match mixer so L/R (and home-indicator) safe-area gutters aren't black.
           backgroundColor: SideDeckTheme.panel,
@@ -212,7 +213,7 @@ class _HomePageState extends State<HomePage> {
                 children: [
                   Expanded(flex: 5, child: _waveDeck(0, SideDeckTheme.accentA)),
                   Expanded(flex: 5, child: _waveDeck(1, SideDeckTheme.accentB)),
-                  if (dj.externalMixer)
+                  if (externalMixer)
                     _mixerBar()
                   else
                     Expanded(flex: 7, child: _mixerBar(expand: true)),
@@ -245,12 +246,33 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  /// One deck. Rebuilds when something it shows changes, except the playhead:
+  /// the waveform and the remaining time follow that by themselves.
   Widget _waveDeck(int i, Color accent) {
     final d = _djReady.deck(i);
+    return SelectBuilder(
+      listenable: _djReady,
+      // Every value the deck shows has to be listed here.
+      select: () => (
+        (d.loaded, d.playing, d.title, d.duration, d.key),
+        (d.bpm, d.rate, _djReady.effectiveRate(i), d.beatOffset, d.synced),
+        (d.loopEnabled, d.loopBars, d.loopStart, d.loopEnd),
+        (d.waveMin, d.waveMax),
+        _djReady.deck(1 - i).loaded, // SYNC needs both decks.
+      ),
+      builder: (context, _) => _waveDeckContent(i, accent),
+    );
+  }
+
+  String _deckInfo(int i) {
+    final d = _djReady.deck(i);
+    if (!d.loaded) return 'Deck ${i == 0 ? 'A' : 'B'} — tap to load a track';
     final remaining = (d.duration - d.position).clamp(0.0, 99999.0);
-    final info = d.loaded
-        ? '${d.title}   ${_bpmLabel(d)}   ${formatKey(d.key)}   −${formatDuration(remaining)}'
-        : 'Deck ${i == 0 ? 'A' : 'B'} — tap to load a track';
+    return '${d.title}   ${_bpmLabel(d)}   ${formatKey(d.key)}   −${formatDuration(remaining)}';
+  }
+
+  Widget _waveDeckContent(int i, Color accent) {
+    final d = _djReady.deck(i);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 2, 4, 0),
@@ -278,22 +300,25 @@ class _HomePageState extends State<HomePage> {
             return Stack(
               fit: StackFit.expand,
               children: [
-                WaveformView(
-                  min: d.waveMin,
-                  max: d.waveMax,
-                  position: d.position,
-                  duration: d.duration,
-                  playing: d.playing,
-                  beatOffset: d.beatOffset,
-                  bpm: d.bpm,
-                  rate: _djReady.effectiveRate(i),
-                  zoomRate: d.rate,
-                  color: accent,
-                  loopEnabled: d.loopEnabled,
-                  loopStart: d.loopStart,
-                  loopEnd: d.loopEnd,
-                  onSeek: d.loaded ? (t) => _djReady.seek(i, t) : null,
-                  onOverviewSeek: d.loaded ? (t) => _djReady.seekTo(i, t) : null,
+                // The wave moves every frame; keep its repaints off the controls.
+                RepaintBoundary(
+                  child: WaveformView(
+                    min: d.waveMin,
+                    max: d.waveMax,
+                    position: d.positionNotifier,
+                    duration: d.duration,
+                    playing: d.playing,
+                    beatOffset: d.beatOffset,
+                    bpm: d.bpm,
+                    rate: _djReady.effectiveRate(i),
+                    zoomRate: d.rate,
+                    color: accent,
+                    loopEnabled: d.loopEnabled,
+                    loopStart: d.loopStart,
+                    loopEnd: d.loopEnd,
+                    onSeek: d.loaded ? (t) => _djReady.seek(i, t) : null,
+                    onOverviewSeek: d.loaded ? (t) => _djReady.seekTo(i, t) : null,
+                  ),
                 ),
                 if (!d.loaded)
                   Positioned.fill(
@@ -307,18 +332,22 @@ class _HomePageState extends State<HomePage> {
                   right: d.loaded ? 88 : 8,
                   top: overview + 3,
                   child: IgnorePointer(
-                    child: Text(
-                      info,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 11,
-                        color: d.loaded ? Colors.white : SideDeckTheme.muted,
-                        shadows: const [
-                          Shadow(color: Colors.black, blurRadius: 6),
-                          Shadow(color: Colors.black, blurRadius: 12),
-                        ],
+                    child: SelectBuilder(
+                      listenable: d.positionNotifier,
+                      select: () => _deckInfo(i),
+                      builder: (context, info) => Text(
+                        info,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 11,
+                          color: d.loaded ? Colors.white : SideDeckTheme.muted,
+                          shadows: const [
+                            Shadow(color: Colors.black, blurRadius: 6),
+                            Shadow(color: Colors.black, blurRadius: 12),
+                          ],
+                        ),
                       ),
                     ),
                   ),
