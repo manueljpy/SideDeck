@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:sidedeck/engine/usb_output.dart';
 import 'package:sidedeck/state/dj_controller.dart';
 import 'package:sidedeck/theme/sidedeck_theme.dart';
+import 'package:sidedeck/ui/select_builder.dart';
 
 /// Mixer under the waveforms: taller EQ/filter faders, xfader, library/settings.
 class MixerStrip extends StatelessWidget {
@@ -26,7 +27,11 @@ class MixerStrip extends StatelessWidget {
         color: SideDeckTheme.panel,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
-          child: _externalCenter(),
+          child: SelectBuilder(
+            listenable: controller,
+            select: () => UsbOutput.deviceLabel(controller.usbDeviceName),
+            builder: (context, name) => _externalCenter(name),
+          ),
         ),
       );
     }
@@ -73,9 +78,13 @@ class MixerStrip extends StatelessWidget {
               trackHeight: 8,
               thumbShape: RoundSliderThumbShape(enabledThumbRadius: 11),
             ),
-            child: CenterDetentSlider(
-              value: controller.xfader,
-              onChanged: controller.setXfader,
+            child: SelectBuilder(
+              listenable: controller,
+              select: () => controller.xfader,
+              builder: (context, value) => CenterDetentSlider(
+                value: value,
+                onChanged: controller.setXfader,
+              ),
             ),
           ),
         ),
@@ -83,8 +92,7 @@ class MixerStrip extends StatelessWidget {
     );
   }
 
-  Widget _externalCenter() {
-    final name = UsbOutput.deviceLabel(controller.usbDeviceName);
+  Widget _externalCenter(String name) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4),
       child: Column(
@@ -134,16 +142,16 @@ class MixerStrip extends StatelessWidget {
     return Row(
       children: [
         Expanded(
-          child: _vSlider('LOW', d.eqLow, -12, 12, accent, (v) => controller.setEq(deck, low: v)),
+          child: _vSlider('LOW', () => d.eqLow, -12, 12, accent, (v) => controller.setEq(deck, low: v)),
         ),
         Expanded(
-          child: _vSlider('MID', d.eqMid, -12, 12, accent, (v) => controller.setEq(deck, mid: v)),
+          child: _vSlider('MID', () => d.eqMid, -12, 12, accent, (v) => controller.setEq(deck, mid: v)),
         ),
         Expanded(
-          child: _vSlider('HIGH', d.eqHigh, -12, 12, accent, (v) => controller.setEq(deck, high: v)),
+          child: _vSlider('HIGH', () => d.eqHigh, -12, 12, accent, (v) => controller.setEq(deck, high: v)),
         ),
         Expanded(
-          child: _vSlider('FILT', d.filter, -1, 1, accent, (v) => controller.setFilter(deck, v)),
+          child: _vSlider('FILT', () => d.filter, -1, 1, accent, (v) => controller.setFilter(deck, v)),
         ),
       ],
     );
@@ -151,7 +159,7 @@ class MixerStrip extends StatelessWidget {
 
   Widget _vSlider(
     String label,
-    double value,
+    double Function() value,
     double min,
     double max,
     Color accent,
@@ -171,11 +179,15 @@ class MixerStrip extends StatelessWidget {
                 thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 9),
                 overlayShape: SliderComponentShape.noOverlay,
               ),
-              child: CenterDetentSlider(
-                value: value.clamp(min, max),
-                min: min,
-                max: max,
-                onChanged: onChanged,
+              child: SelectBuilder(
+                listenable: controller,
+                select: value,
+                builder: (context, v) => CenterDetentSlider(
+                  value: v.clamp(min, max),
+                  min: min,
+                  max: max,
+                  onChanged: onChanged,
+                ),
               ),
             ),
           ),
