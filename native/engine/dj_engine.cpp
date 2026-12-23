@@ -2,6 +2,8 @@
 
 #include "analyze.hpp"
 #include "biquad.hpp"
+#include "glide.hpp"
+#include "limiter.hpp"
 #include "id3_meta.hpp"
 #include "last_error.hpp"
 
@@ -54,8 +56,6 @@ constexpr int kLoopFadeFrames = 512;
 
 constexpr float kEqLowHz = 246.0f;
 constexpr float kEqHighHz = 2484.0f;
-constexpr float kFilterMinHz = 13.0f;
-constexpr float kFilterMaxHz = 22050.0f;
 constexpr float kXfaderTransform = 1.0f;
 
 inline float clamp01(float v) { return std::max(0.0f, std::min(1.0f, v)); }
@@ -84,6 +84,13 @@ inline void xfaderGains(float x, float& gainA, float& gainB) {
   }
 }
 
+// What the listener currently hears of a deck's controls, on its way to
+// whatever they were last set to. Guarded by Deck::mutex, like the targets.
+struct DeckFx {
+  Glide volume, low, mid, high;
+  SweepFilter filter;
+};
+
 struct Deck {
   std::mutex mutex;
   ChunkCache cache;
@@ -99,7 +106,6 @@ struct Deck {
   float rate = 1.0f;
   bool keylock = true;
   float filter = 0.0f; // -1 HPF .. 0 flat .. +1 LPF
-  float eqLow = 0, eqMid = 0, eqHigh = 0;
   float eqLowG = 1, eqMidG = 1, eqHighG = 1;
   double cuePoint = 0.0;
   double hotcues[kHotCues] = {-1, -1, -1, -1};
@@ -127,7 +133,7 @@ struct Deck {
   LR4 eqMidHpL, eqMidHpR;   // HPF @ 246 Hz
   LR4 eqMidLpL, eqMidLpR;   // LPF @ 2484 Hz
   LR4 eqHiL, eqHiR;         // HPF @ 2484 Hz
-  Biquad filtL, filtR;
+  DeckFx fx;
 
   // Signalsmith Stretch: tempo change with pitch held (keylock).
   // playhead is the audible position; stretchRead is the input cursor (ahead by latency).
@@ -296,8 +302,7 @@ struct Deck {
     eqMidLpR.reset();
     eqHiL.reset();
     eqHiR.reset();
-    filtL.reset();
-    filtR.reset();
+    fx.filter.clearState();
   }
 
   void applyJump(double newPlayhead) {
@@ -318,28 +323,47 @@ struct Deck {
     eqMidLpR.lowPass(sr, kEqHighHz);
     eqHiL.highPass(sr, kEqHighHz);
     eqHiR.highPass(sr, kEqHighHz);
-    eqLowG = eqBandGain(eqLow);
-    eqMidG = eqBandGain(eqMid);
-    eqHighG = eqBandGain(eqHigh);
   }
 
-  void rebuildFilter(float sr) {
-    const float mag = std::fabs(filter);
-    if (mag <= 0.02f) {
-      filtL.identity();
-      filtR.identity();
-      return;
-    }
-    const float t = (mag - 0.02f) / 0.98f;
-    const float fMax = std::min(kFilterMaxHz, std::max(100.0f, sr * 0.45f));
-    if (filter > 0.0f) {
-      const float freq = fMax * std::pow(kFilterMinHz / fMax, t);
-      filtL.lowPass(sr, freq, LR4::kButterQ);
-      filtR.lowPass(sr, freq, LR4::kButterQ);
-    } else {
-      const float freq = kFilterMinHz * std::pow(fMax / kFilterMinHz, t);
-      filtL.highPass(sr, freq, LR4::kButterQ);
-      filtR.highPass(sr, freq, LR4::kButterQ);
+  // Nothing is audible, so there is nothing to glide from.
+  void snapFx() {
+    fx.volume.snap(gain * fader);
+    fx.low.snap(eqLowG);
+    fx.mid.snap(eqMidG);
+    fx.high.snap(eqHighG);
+    fx.filter.snap(filter);
+  }
+
+  void applyFx(float* left, float* right, int frames) {
+    const float sr = (float)std::max(1, sampleRate);
+    for (int at = 0; at < frames; at += kGlideBlock) {
+      const int n = std::min(kGlideBlock, frames - at);
+      float* l = left + at;
+      float* r = right + at;
+      const float k = 1.0f / (float)n;
+      float low = fx.low.advance(eqLowG, n, sr);
+      float mid = fx.mid.advance(eqMidG, n, sr);
+      float high = fx.high.advance(eqHighG, n, sr);
+      const float lowStep = (fx.low.value - low) * k;
+      const float midStep = (fx.mid.value - mid) * k;
+      const float highStep = (fx.high.value - high) * k;
+      for (int i = 0; i < n; ++i) {
+        low += lowStep;
+        mid += midStep;
+        high += highStep;
+        l[i] = eqLoL.process(l[i]) * low + eqMidLpL.process(eqMidHpL.process(l[i])) * mid +
+               eqHiL.process(l[i]) * high;
+        r[i] = eqLoR.process(r[i]) * low + eqMidLpR.process(eqMidHpR.process(r[i])) * mid +
+               eqHiR.process(r[i]) * high;
+      }
+      fx.filter.process(l, r, n, filter, sr);
+      float volume = fx.volume.advance(gain * fader, n, sr);
+      const float volumeStep = (fx.volume.value - volume) * k;
+      for (int i = 0; i < n; ++i) {
+        volume += volumeStep;
+        l[i] *= volume;
+        r[i] *= volume;
+      }
     }
   }
 
@@ -451,6 +475,11 @@ struct Engine {
   std::atomic<bool> reconnecting{false};
   std::atomic<bool> managingStream{false};
   std::vector<float> mixAL, mixAR, mixBL, mixBR;
+  // Audio thread only. One limiter per output pair: the mix, or each deck
+  // when an external mixer does the mixing.
+  Limiter limiters[2];
+  Glide mixA, mixB;
+  bool wasSplit = false;
 
   Engine() {
 #ifdef __APPLE__
@@ -519,14 +548,12 @@ struct Engine {
         d.playing = wasPlaying && d.loaded;
         d.hintHot();
         d.rebuildEq((float)newSr);
-        d.rebuildFilter((float)newSr);
       } else {
         std::lock_guard<std::mutex> dl(d.mutex);
         if (!d.loaded) {
           d.sampleRate = newSr;
         }
         d.rebuildEq((float)newSr);
-        d.rebuildFilter((float)newSr);
       }
     }
   }
@@ -660,6 +687,7 @@ struct Engine {
       return;
     }
     if (!d.loaded || d.totalFrames < 2) {
+      d.snapFx();
       std::fill(left, left + frames, 0.0f);
       std::fill(right, right + frames, 0.0f);
       return;
@@ -669,7 +697,10 @@ struct Engine {
     bool filled = false;
     if (jumpTo >= 0 && d.playing) {
       // Old pass must not wrap: a shortened loop would snap before the xf.
+      // Both passes cover the same moment, so both glide from the same place.
+      const DeckFx before = d.fx;
       renderPlay(d, d.jumpXfL.data(), d.jumpXfR.data(), frames, false);
+      d.fx = before;
       d.applyJump((double)jumpTo);
       d.playing = true; // old pass can hit EOF and clear this
       renderPlay(d, left, right, frames, true);
@@ -686,6 +717,7 @@ struct Engine {
 
     if (!filled) {
       if (!d.playing && d.gate <= 0.0f) {
+        d.snapFx();
         std::fill(left, left + frames, 0.0f);
         std::fill(right, right + frames, 0.0f);
         d.pauseXf = false;
@@ -732,22 +764,6 @@ struct Engine {
     // which underruns the whole mix even when this deck is xfaded out.
     const bool useKeylock = d.keylock;
 
-    auto applyFx = [&](float& l, float& r) {
-      const float loL = d.eqLoL.process(l);
-      const float midL = d.eqMidLpL.process(d.eqMidHpL.process(l));
-      const float hiL = d.eqHiL.process(l);
-      l = loL * d.eqLowG + midL * d.eqMidG + hiL * d.eqHighG;
-      const float loR = d.eqLoR.process(r);
-      const float midR = d.eqMidLpR.process(d.eqMidHpR.process(r));
-      const float hiR = d.eqHiR.process(r);
-      r = loR * d.eqLowG + midR * d.eqMidG + hiR * d.eqHighG;
-      l = d.filtL.process(l);
-      r = d.filtR.process(r);
-      const float g = d.gain * d.fader;
-      l *= g;
-      r *= g;
-    };
-
     if (useKeylock) {
       d.ensureStretcher();
       if (!d.stretchPrimed) {
@@ -773,13 +789,9 @@ struct Engine {
       float* outPtrs[2] = {d.stretchOutL.data(), d.stretchOutR.data()};
       d.stretcher.process(inPtrs, inN, outPtrs, frames);
 
-      for (int i = 0; i < frames; ++i) {
-        float l = d.stretchOutL[i];
-        float r = d.stretchOutR[i];
-        applyFx(l, r);
-        left[i] = l;
-        right[i] = r;
-      }
+      std::copy(d.stretchOutL.begin(), d.stretchOutL.begin() + frames, left);
+      std::copy(d.stretchOutR.begin(), d.stretchOutR.begin() + frames, right);
+      d.applyFx(left, right, frames);
       d.playhead += (double)frames * (double)rate;
       if (allowLoopWrap && d.loopEnabled) {
         const double sr = (double)std::max(1, d.sampleRate);
@@ -806,9 +818,7 @@ struct Engine {
 
     // Keylock off: classic resample (pitch follows tempo).
     d.playhead = d.readLooped(d.playhead, (double)rate, left, right, frames, allowLoopWrap);
-    for (int i = 0; i < frames; ++i) {
-      applyFx(left[i], right[i]);
-    }
+    d.applyFx(left, right, frames);
     if (!d.loopEnabled && d.playhead >= totalFrames - 1) {
       d.playing = false;
       d.playhead = (double)std::max(0, totalFrames - 1);
@@ -824,32 +834,48 @@ struct Engine {
     renderDeck(decks[0], mixAL.data(), mixAR.data(), n);
     renderDeck(decks[1], mixBL.data(), mixBR.data(), n);
 
-    const float x = xfader.load();
+    const int sr = std::max(1, engineSampleRate.load());
+    const bool split = outputMode.load() == 1 && channels >= 4;
     float gainA = 1.0f;
     float gainB = 1.0f;
-    xfaderGains(x, gainA, gainB);
+    if (!split) {
+      xfaderGains(xfader.load(), gainA, gainB);
+    }
     const float m = master.load();
-    const bool split = outputMode.load() == 1 && channels >= 4;
-
-    if (split) {
-      for (int i = 0; i < n; ++i) {
-        const int base = i * channels;
-        out[base + 0] = std::max(-1.0f, std::min(1.0f, mixAL[i] * m));
-        out[base + 1] = std::max(-1.0f, std::min(1.0f, mixAR[i] * m));
-        out[base + 2] = std::max(-1.0f, std::min(1.0f, mixBL[i] * m));
-        out[base + 3] = std::max(-1.0f, std::min(1.0f, mixBR[i] * m));
-        for (int c = 4; c < channels; ++c) {
-          out[base + c] = 0.0f;
-        }
+    for (auto& limiter : limiters) {
+      limiter.prepare(sr);
+      if (split != wasSplit) {
+        limiter.reset();
       }
-    } else {
-      for (int i = 0; i < n; ++i) {
-        const float l = (mixAL[i] * gainA + mixBL[i] * gainB) * m;
-        const float r = (mixAR[i] * gainA + mixBR[i] * gainB) * m;
-        out[i * channels + 0] = std::max(-1.0f, std::min(1.0f, l));
-        out[i * channels + 1] = std::max(-1.0f, std::min(1.0f, r));
-        for (int c = 2; c < channels; ++c) {
-          out[i * channels + c] = 0.0f;
+    }
+    if (split != wasSplit) {
+      mixA.snap(gainA * m);
+      mixB.snap(gainB * m);
+      wasSplit = split;
+    }
+
+    for (int at = 0; at < n; at += kGlideBlock) {
+      const int len = std::min(kGlideBlock, n - at);
+      float a = mixA.advance(gainA * m, len, (float)sr);
+      float b = mixB.advance(gainB * m, len, (float)sr);
+      const float aStep = (mixA.value - a) / (float)len;
+      const float bStep = (mixB.value - b) / (float)len;
+      for (int i = at; i < at + len; ++i) {
+        a += aStep;
+        b += bStep;
+        float* o = out + i * channels;
+        std::fill(o, o + channels, 0.0f);
+        if (split) {
+          o[0] = mixAL[i] * a;
+          o[1] = mixAR[i] * a;
+          o[2] = mixBL[i] * b;
+          o[3] = mixBR[i] * b;
+          limiters[0].process(o[0], o[1]);
+          limiters[1].process(o[2], o[3]);
+        } else {
+          o[0] = mixAL[i] * a + mixBL[i] * b;
+          o[1] = mixAR[i] * a + mixBR[i] * b;
+          limiters[0].process(o[0], o[1]);
         }
       }
     }
@@ -1078,7 +1104,7 @@ int dj_load_with_analysis(DjEngine engine, int deck, const char* path, float bpm
   d.gate = 0.0f;
   d.pauseXf = false;
   d.rebuildEq((float)sr);
-  d.rebuildFilter((float)sr);
+  d.snapFx();
   d.hintHot();
   LOGI("loaded deck %d frames=%lld bpm=%.2f key=%d", deck, (long long)d.totalFrames, d.bpm, d.key);
   return d.loaded ? 1 : 0;
@@ -1235,24 +1261,20 @@ void dj_set_eq(DjEngine engine, int deck, float low_db, float mid_db, float high
   if (deck < 0 || deck > 1) {
     return;
   }
-  auto* e = asEngine(engine);
-  Deck& d = e->decks[deck];
+  Deck& d = asEngine(engine)->decks[deck];
   std::lock_guard<std::mutex> lock(d.mutex);
-  d.eqLow = low_db;
-  d.eqMid = mid_db;
-  d.eqHigh = high_db;
-  d.rebuildEq((float)e->engineSampleRate.load());
+  d.eqLowG = eqBandGain(low_db);
+  d.eqMidG = eqBandGain(mid_db);
+  d.eqHighG = eqBandGain(high_db);
 }
 
 void dj_set_filter(DjEngine engine, int deck, float amount) {
   if (deck < 0 || deck > 1) {
     return;
   }
-  auto* e = asEngine(engine);
-  Deck& d = e->decks[deck];
+  Deck& d = asEngine(engine)->decks[deck];
   std::lock_guard<std::mutex> lock(d.mutex);
   d.filter = std::max(-1.0f, std::min(1.0f, amount));
-  d.rebuildFilter((float)e->engineSampleRate.load());
 }
 
 void dj_set_fader(DjEngine engine, int deck, float linear) {
