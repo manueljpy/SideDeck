@@ -49,6 +49,8 @@ namespace {
 constexpr int kWaveformBins = 32768;
 constexpr int kHotCues = 4;
 constexpr int kMaxCallbackFrames = 2048;
+// ~11 ms at 48 kHz. Smallest output buffer to play from; doubles at most.
+constexpr int kBufferFrames = 512;
 constexpr int kMaxStretchInFrames = kMaxCallbackFrames * 2 + 256;
 // Loop wrap crossfade, in source frames (~10 ms at 48 kHz). Long enough to
 // hide a bass phase jump at the splice.
@@ -462,6 +464,8 @@ struct Engine {
   std::mutex cacheOpenMutex;
 #ifdef __ANDROID__
   std::shared_ptr<oboe::AudioStream> stream;
+  // Belongs to the open stream. Set before it starts, then audio thread only.
+  std::unique_ptr<oboe::LatencyTuner> bufferTuner;
 #elif defined(__APPLE__)
   IosAudio* iosAudio = nullptr;
 #endif
@@ -623,7 +627,18 @@ struct Engine {
     const int newCh = stream->getChannelCount();
     engineSampleRate.store(newSr);
     engineChannels.store(newCh);
-    LOGI("stream open sr=%d ch=%d fmt=%s", newSr, newCh, oboe::convertToText(stream->getFormat()));
+
+    // A jump on a keylock deck costs far more than a normal callback, and the
+    // low-latency default of two bursts has no room for it. Start with more,
+    // and let dropouts grow it on phones that still can't keep up.
+    const int buffer = std::max(kBufferFrames, stream->getFramesPerBurst() * 2);
+    bufferTuner = std::make_unique<oboe::LatencyTuner>(*stream, buffer * 2);
+    bufferTuner->setMinimumBufferSize(buffer);
+    bufferTuner->setBufferSizeIncrement(buffer / 2);
+    stream->setBufferSizeInFrames(buffer);
+    LOGI("stream open sr=%d ch=%d fmt=%s burst=%d buffer=%d", newSr, newCh,
+         oboe::convertToText(stream->getFormat()), stream->getFramesPerBurst(),
+         stream->getBufferSizeInFrames());
 
     applyLoadedDeckSampleRate(newSr);
 
@@ -893,6 +908,7 @@ struct Engine {
     const int ch = std::max(1, s->getChannelCount());
     engineChannels.store(ch);
     renderInterleaved(static_cast<float*>(audioData), numFrames, ch);
+    bufferTuner->tune();
     return oboe::DataCallbackResult::Continue;
   }
 
