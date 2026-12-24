@@ -1,0 +1,4 @@
+- Browse the library by songs, folders and M3U playlists
+- Improved performance
+- Clearer beatgrid lines
+- Loading a track no longer freezes the screen
