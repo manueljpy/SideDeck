@@ -42,15 +42,23 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   final _search = TextEditingController();
   int _tab = 0;
 
+  /// Tapped song (local path or remote id). Its buttons say Load A / Load B.
+  String? _tappedSong;
+
   @override
   void initState() {
     super.initState();
+    _search.text = widget.library.query;
     _loadClient();
     widget.library.addListener(_onLib);
     widget.dj.addListener(_onLib);
   }
 
   void _onLib() {
+    // Opening a folder or playlist clears the filter.
+    if (_tab == 0 && _search.text != widget.library.query) {
+      _search.text = widget.library.query;
+    }
     if (mounted) setState(() {});
   }
 
@@ -282,13 +290,13 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    final lib = widget.library;
     final tracks = _sorted(
-      widget.library.filtered,
+      lib.filtered,
       (t) => (title: t.title, artist: t.artist, bpm: t.bpm, key: t.key),
     );
-    final lib = widget.library;
 
-    return Material(
+    final page = Material(
       color: SideDeckTheme.panel,
       child: SafeArea(
         left: false,
@@ -337,6 +345,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
                     onSelected: widget.library.setSort,
                     itemBuilder: (context) => [
                       _sortItem(TrackSort.name, 'Name'),
+                      _sortItem(TrackSort.artist, 'Artist'),
                       _sortItem(TrackSort.bpm, 'BPM'),
                       _sortItem(TrackSort.key, 'Key'),
                     ],
@@ -379,12 +388,6 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
                         ],
                       ),
                     IconButton(
-                      tooltip: 'Pick files',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: lib.loading || lib.analyzing ? null : lib.pickFiles,
-                      icon: const Icon(Icons.audio_file, size: 22),
-                    ),
-                    IconButton(
                       tooltip: 'Pick folder',
                       visualDensity: VisualDensity.compact,
                       onPressed: lib.loading || lib.analyzing ? null : lib.pickFolder,
@@ -404,6 +407,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
                 child: _statusLine(lib),
               ),
+            if (_tab == 0) _localHeader(tracks.length),
             if (_tab == 1 && _openPlaylist != null) _playlistHeader(),
             Expanded(
               child: _tab == 0 ? _localList(tracks) : _remoteList(),
@@ -411,6 +415,13 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
           ],
         ),
       ),
+    );
+    return PopScope(
+      canPop: _tab != 0 || lib.openName == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) lib.goBack();
+      },
+      child: page,
     );
   }
 
@@ -512,7 +523,15 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   }
 
   Widget _tabBtn(String label, int i) {
-    final on = _tab == i;
+    return _pillBtn(label, _tab == i, () {
+      setState(() => _tab = i);
+      if (i == 1 && _client != null && !_searching && _openPlaylist == null && _playlists.isEmpty) {
+        _loadPlaylists();
+      }
+    });
+  }
+
+  Widget _pillBtn(String label, bool on, VoidCallback onPressed) {
     return Padding(
       padding: const EdgeInsets.only(right: 2),
       child: TextButton(
@@ -523,12 +542,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
           foregroundColor: on ? Colors.white : SideDeckTheme.muted,
           backgroundColor: on ? SideDeckTheme.panelAlt : Colors.transparent,
         ),
-        onPressed: () {
-          setState(() => _tab = i);
-          if (i == 1 && _client != null && !_searching && _openPlaylist == null && _playlists.isEmpty) {
-            _loadPlaylists();
-          }
-        },
+        onPressed: onPressed,
         child: Text(
           label,
           style: TextStyle(
@@ -590,6 +604,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   }
 
   Widget _songRow({
+    required String id,
     required bool busyThis,
     required String analyzeTooltip,
     required VoidCallback? onAnalyze,
@@ -601,44 +616,117 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
     required double durationSec,
     required List<Widget> actions,
   }) {
+    return InkWell(
+      onTap: () => setState(() => _tappedSong = _tappedSong == id ? null : id),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(2, 4, 8, 4),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 32,
+              height: 32,
+              child: busyThis
+                  ? const Padding(
+                      padding: EdgeInsets.all(6),
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : IconButton(
+                      tooltip: analyzeTooltip,
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+                      onPressed: onAnalyze,
+                      icon: const Icon(Icons.graphic_eq, size: 20),
+                    ),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  ?_trackArtist(artist, status: status),
+                ],
+              ),
+            ),
+            _trackMeta(bpm, key, durationSec),
+            const SizedBox(width: 6),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 150),
+              alignment: Alignment.centerRight,
+              child: Row(mainAxisSize: MainAxisSize.min, children: actions),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _localHeader(int songCount) {
+    final lib = widget.library;
+    final name = lib.openName;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(2, 4, 8, 4),
+      padding: const EdgeInsets.fromLTRB(8, 0, 12, 4),
       child: Row(
         children: [
-          SizedBox(
-            width: 32,
-            height: 32,
-            child: busyThis
-                ? const Padding(
-                    padding: EdgeInsets.all(6),
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : IconButton(
-                    tooltip: analyzeTooltip,
-                    visualDensity: VisualDensity.compact,
-                    padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints.tightFor(width: 32, height: 32),
-                    onPressed: onAnalyze,
-                    icon: const Icon(Icons.graphic_eq, size: 20),
-                  ),
-          ),
-          const SizedBox(width: 4),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                ?_trackArtist(artist, status: status),
-              ],
+          for (final (label, view) in const [
+            ('Songs', LibraryView.songs),
+            ('Folders', LibraryView.folders),
+            ('Playlists', LibraryView.playlists),
+          ])
+            _pillBtn(label, lib.view == view, () => lib.setView(view)),
+          if (name != null) ...[
+            IconButton(
+              tooltip: 'Back',
+              visualDensity: VisualDensity.compact,
+              onPressed: lib.goBack,
+              icon: const Icon(Icons.arrow_back, size: 20),
             ),
-          ),
-          _trackMeta(bpm, key, durationSec),
-          const SizedBox(width: 6),
-          ...actions,
+            Expanded(
+              child: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            Text(
+              _countText(songCount),
+              style: const TextStyle(color: SideDeckTheme.muted, fontSize: 12),
+            ),
+          ],
         ],
       ),
     );
+  }
+
+  String _countText(int n) => n == 1 ? '1 track' : '$n tracks';
+
+  Widget _localRow(IconData icon, String name, String? count, VoidCallback onTap) {
+    return ListTile(
+      dense: true,
+      leading: Icon(icon, size: 22),
+      title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: count == null
+          ? null
+          : Text(count, style: const TextStyle(color: SideDeckTheme.muted, fontSize: 12)),
+      trailing: const Icon(Icons.chevron_right, size: 20, color: SideDeckTheme.muted),
+      onTap: onTap,
+    );
+  }
+
+  String _emptyText(LibraryController lib) {
+    if (lib.query.trim().isNotEmpty) return 'No matches.';
+    if (lib.view == LibraryView.playlists) {
+      if (lib.openPlaylist != null) {
+        return 'None of the songs in this playlist are in your music folder.';
+      }
+      if (lib.folderPath != null) return 'No playlists (.m3u) in your music folder.';
+    }
+    if (lib.folderPath != null) return 'No songs in this folder.';
+    return 'Tap the folder icon, choose the main folder of your music.\n'
+        'Then Analyze (waveform icon) for BPM/key, or tap A / B to load.';
   }
 
   Widget _localList(List<LibraryTrack> tracks) {
@@ -646,27 +734,40 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
     if (lib.loading) {
       return const Center(child: CircularProgressIndicator());
     }
-    if (tracks.isEmpty) {
-      return const Center(
+    final rows = <Widget>[
+      if (lib.view == LibraryView.folders)
+        for (final folder in lib.filteredFolders)
+          _localRow(Icons.folder, lib.folderName(folder), null, () => lib.openFolder(folder)),
+      if (lib.view == LibraryView.playlists && lib.openPlaylist == null)
+        for (final pl in lib.filteredPlaylists)
+          _localRow(Icons.queue_music, pl.name, _countText(pl.songs.length),
+              () => lib.showPlaylist(pl)),
+    ];
+    if (rows.isEmpty && tracks.isEmpty) {
+      return Center(
         child: Padding(
-          padding: EdgeInsets.all(24),
+          padding: const EdgeInsets.all(24),
           child: Text(
-            'Tap the folder icon, choose your music folder.\n'
-            'Then Analyze (waveform icon) for BPM/key, or tap A / B to load.',
+            _emptyText(lib),
             textAlign: TextAlign.center,
-            style: TextStyle(color: SideDeckTheme.muted),
+            style: const TextStyle(color: SideDeckTheme.muted),
           ),
         ),
       );
     }
     return ListView.builder(
-      itemCount: tracks.length,
+      // A new list for each folder or playlist, so it starts at the top.
+      key: ValueKey((lib.view, lib.currentFolder, lib.openPlaylist)),
+      itemCount: rows.length + tracks.length,
       itemBuilder: (context, i) {
-        final t = tracks[i];
+        if (i < rows.length) return rows[i];
+        final t = tracks[i - rows.length];
         final analyzingThis = lib.analyzingPath == t.path;
         final loadingThis = widget.dj.loadingPath == t.path;
         final busy = lib.analyzing || widget.dj.loadingDeck != null;
+        bool isSong(String path) => path == t.path;
         return _songRow(
+          id: t.path,
           busyThis: analyzingThis,
           analyzeTooltip: t.hasAnalysis
               ? 'Re-analyze BPM / grid'
@@ -678,18 +779,35 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
           key: t.key,
           durationSec: t.durationMs / 1000.0,
           actions: [
-            _deckBtn('A', busy ? null : () => _loadLocal(t, 0), loadingThis && widget.dj.loadingDeck == 0),
+            _deckBtn(0, t.path, isSong, busy ? null : () => _loadLocal(t, 0), loadingThis && widget.dj.loadingDeck == 0),
             const SizedBox(width: 8),
-            _deckBtn('B', busy ? null : () => _loadLocal(t, 1), loadingThis && widget.dj.loadingDeck == 1),
+            _deckBtn(1, t.path, isSong, busy ? null : () => _loadLocal(t, 1), loadingThis && widget.dj.loadingDeck == 1),
           ],
         );
       },
     );
   }
 
-  Widget _deckBtn(String label, VoidCallback? onPressed, [bool loading = false]) {
+  /// Shows in the deck's color while the row's song is loaded on it.
+  Widget _deckBtn(
+    int deck,
+    String id,
+    bool Function(String path) isSong,
+    VoidCallback? onPressed, [
+    bool loading = false,
+  ]) {
+    final d = widget.dj.deck(deck);
+    final loaded = d.loaded && isSong(d.path ?? '');
+    final color = !loaded
+        ? SideDeckTheme.panelAlt
+        : deck == 0
+            ? SideDeckTheme.accentA
+            : SideDeckTheme.accentB;
     return FilledButton(
       style: FilledButton.styleFrom(
+        backgroundColor: color,
+        foregroundColor: loaded ? SideDeckTheme.bg : SideDeckTheme.text,
+        disabledBackgroundColor: loaded ? color.withValues(alpha: 0.5) : null,
         minimumSize: const Size(36, 32),
         padding: const EdgeInsets.symmetric(horizontal: 10),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -702,7 +820,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
               height: 14,
               child: CircularProgressIndicator(strokeWidth: 2),
             )
-          : Text(label),
+          : Text('${_tappedSong == id ? 'Load ' : ''}${deck == 0 ? 'A' : 'B'}'),
     );
   }
 
@@ -830,7 +948,11 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
         final meta = _remoteMeta[t.id];
         final busyThis = _remoteBusyId == t.id;
         final busy = _remoteBusyId != null || widget.dj.loadingDeck != null;
+        bool isSong(String path) =>
+            p.basename(p.dirname(path)) == 'sidedeck_cache' &&
+            p.basename(path) == SubsonicClient.cacheFileName(t);
         return _songRow(
+          id: t.id,
           busyThis: busyThis,
           analyzeTooltip: meta == null
               ? 'Download & analyze'
@@ -843,9 +965,9 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
           key: meta?.key,
           durationSec: t.duration.toDouble(),
           actions: [
-            _deckBtn('A', busy ? null : () => _loadRemote(t, 0)),
+            _deckBtn(0, t.id, isSong, busy ? null : () => _loadRemote(t, 0)),
             const SizedBox(width: 8),
-            _deckBtn('B', busy ? null : () => _loadRemote(t, 1)),
+            _deckBtn(1, t.id, isSong, busy ? null : () => _loadRemote(t, 1)),
           ],
         );
       },

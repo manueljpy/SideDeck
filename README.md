@@ -66,7 +66,7 @@ engine is compiled by CMake during the Xcode build.
 - Beat detector: Queen Mary TempoTrackV2 + Mixxx BeatUtils; key: Queen Mary GetKeyMode
 - Sync, loops (½ / ×2 on the waveform), BPM ±0.1, temporary pitch bend
 - Waveform tap jumps ±4 beats; GRID edits the beatgrid (1 beat or 5 ms)
-- Local folder/file picker; sort; analyze missing or all (iPhone: Files app / Finder sharing)
+- Pick your main music folder and browse it by songs, folders or M3U playlists; sort; analyze missing or all
 - Library highlights keys compatible with a loaded deck
 - Subsonic browse and cache-to-file
 - External USB mixer: Deck A → channels 1–2, Deck B → channels 3–4

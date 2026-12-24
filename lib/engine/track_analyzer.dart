@@ -55,6 +55,9 @@ TrackAnalysis? analyzeTrackFile(String path) {
   }
 }
 
+Future<List<double>> fileDurationsOffUi(List<String> paths) =>
+    Isolate.run(() => [for (final path in paths) fileDurationSec(path)]);
+
 Future<TrackAnalysis?> analyzeTrackFileOffUi(String path) async {
   try {
     return await Isolate.run(() => analyzeTrackFile(path));

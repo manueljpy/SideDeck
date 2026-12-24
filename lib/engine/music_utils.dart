@@ -22,12 +22,6 @@ bool isNativeAudioExtension(String ext) {
   return nativeAudioExtensions.contains(e);
 }
 
-/// file_picker on Android wants both casings listed.
-List<String> nativeAudioPickerExtensions() => [
-      ...nativeAudioExtensions,
-      ...nativeAudioExtensions.map((e) => e.toUpperCase()),
-    ];
-
 const keyNames = [
   'C',
   'C#',
@@ -98,7 +92,7 @@ String formatDuration(double seconds) {
   );
 }
 
-enum TrackSort { name, bpm, key }
+enum TrackSort { name, artist, bpm, key }
 
 int compareTrackSort(
   TrackSort sort,
@@ -116,6 +110,11 @@ int compareTrackSort(
     case TrackSort.name:
       final c = byName();
       return c != 0 ? c : artistA.toLowerCase().compareTo(artistB.toLowerCase());
+    case TrackSort.artist:
+      // Songs without an artist go last, like those without BPM or key.
+      if (artistA.isEmpty != artistB.isEmpty) return artistA.isEmpty ? 1 : -1;
+      final c = artistA.toLowerCase().compareTo(artistB.toLowerCase());
+      return c != 0 ? c : byName();
     case TrackSort.bpm:
       final a = bpmA == null || bpmA <= 0 ? 1e9 : bpmA;
       final b = bpmB == null || bpmB <= 0 ? 1e9 : bpmB;

@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -30,16 +32,79 @@ class LibraryTrack {
 
   bool get hasAnalysis => bpm != null && bpm! > 0;
 
-  LibraryTrack copyWith({double? bpm, int? key}) {
+  LibraryTrack copyWith({int? durationMs, double? bpm, int? key}) {
     return LibraryTrack(
       path: path,
       title: title,
       artist: artist,
-      durationMs: durationMs,
+      durationMs: durationMs ?? this.durationMs,
       bpm: bpm ?? this.bpm,
       key: key ?? this.key,
     );
   }
+}
+
+/// Song paths listed in an M3U file. Relative ones start from [baseDir].
+List<String> parseM3u(List<int> bytes, String baseDir) {
+  String text;
+  try {
+    text = utf8.decode(bytes);
+  } on FormatException {
+    text = latin1.decode(bytes);
+  }
+  final paths = <String>[];
+  for (final raw in const LineSplitter().convert(text)) {
+    var line = raw.trim();
+    if (line.isEmpty || line.startsWith('#')) continue;
+    if (line.startsWith('file:')) {
+      try {
+        line = Uri.parse(line).toFilePath(windows: false);
+      } catch (_) {
+        continue;
+      }
+    }
+    paths.add(p.posix.normalize(p.posix.join(baseDir, line.replaceAll('\\', '/'))));
+  }
+  return paths;
+}
+
+/// An M3U file found in the main folder.
+class LocalPlaylist {
+  LocalPlaylist({required this.path, required this.songs});
+
+  final String path;
+
+  /// Paths of its songs that are in the library.
+  final Set<String> songs;
+
+  String get name => p.basenameWithoutExtension(path);
+}
+
+enum LibraryView { songs, folders, playlists }
+
+/// Folders and songs directly inside [folder]. Only folders with songs
+/// somewhere below them are listed.
+({List<String> folders, List<LibraryTrack> songs}) folderContents(
+  String folder,
+  List<LibraryTrack> tracks,
+) {
+  final prefix = folder.endsWith('/') ? folder : '$folder/';
+  final folders = <String>{};
+  final songs = <LibraryTrack>[];
+  for (final t in tracks) {
+    if (!t.path.startsWith(prefix)) continue;
+    final slash = t.path.indexOf('/', prefix.length);
+    if (slash < 0) {
+      songs.add(t);
+    } else {
+      folders.add(t.path.substring(0, slash));
+    }
+  }
+  return (
+    folders: folders.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase())),
+    songs: songs,
+  );
 }
 
 class LibraryController extends ChangeNotifier {
@@ -49,12 +114,23 @@ class LibraryController extends ChangeNotifier {
 
   final AnalysisCache _cache = AnalysisCache.instance;
   final List<LibraryTrack> tracks = [];
+  final List<LocalPlaylist> playlists = [];
+
+  // Kept here so the library reopens where it was left.
+  LibraryView view = LibraryView.songs;
+  LocalPlaylist? openPlaylist;
+  String? _openFolder;
+
   String query = '';
   TrackSort sort = TrackSort.name;
   bool loading = false;
   String? error;
   String? folderPath;
+
+  /// The app's own folder in the Files app. iPhone only.
+  String? _docsPath;
   bool _disposed = false;
+  int _scans = 0;
 
   bool analyzing = false;
   bool _cancelAnalyze = false;
@@ -62,16 +138,83 @@ class LibraryController extends ChangeNotifier {
   int analyzeTotal = 0;
   String? analyzingPath;
 
+  bool _matches(String text) => text.toLowerCase().contains(query.trim().toLowerCase());
+
+  List<LibraryTrack> _filter(Iterable<LibraryTrack> src) =>
+      src.where((t) => _matches(t.title) || _matches(t.artist)).toList();
+
+  /// Songs to show in the current view.
   List<LibraryTrack> get filtered {
-    final q = query.trim().toLowerCase();
-    if (q.isEmpty) return List.unmodifiable(tracks);
-    return tracks
-        .where(
-          (t) =>
-              t.title.toLowerCase().contains(q) ||
-              t.artist.toLowerCase().contains(q),
-        )
-        .toList();
+    switch (view) {
+      case LibraryView.songs:
+        return _filter(tracks);
+      case LibraryView.folders:
+        final folder = currentFolder;
+        return folder == null ? [] : _filter(folderContents(folder, tracks).songs);
+      case LibraryView.playlists:
+        final songs = openPlaylist?.songs;
+        return songs == null ? [] : _filter(tracks.where((t) => songs.contains(t.path)));
+    }
+  }
+
+  List<LocalPlaylist> get filteredPlaylists =>
+      playlists.where((pl) => _matches(pl.name)).toList();
+
+  /// Top folders that have songs: the main one and, on iPhone, the app's own.
+  List<String> get _roots => [
+        for (final root in [folderPath, _docsPath])
+          if (root != null && tracks.any((t) => t.path.startsWith('$root/'))) root,
+      ];
+
+  /// Null while choosing between top folders.
+  String? get currentFolder {
+    if (_openFolder != null) return _openFolder;
+    final roots = _roots;
+    return roots.length == 1 ? roots.single : null;
+  }
+
+  List<String> get filteredFolders {
+    final folder = currentFolder;
+    final folders = folder == null ? _roots : folderContents(folder, tracks).folders;
+    return folders.where((f) => _matches(folderName(f))).toList();
+  }
+
+  String folderName(String path) => path == _docsPath ? 'SideDeck' : p.basename(path);
+
+  /// Name of the open folder or playlist, null at the top of a view.
+  String? get openName => switch (view) {
+        LibraryView.songs => null,
+        LibraryView.folders => _openFolder == null ? null : folderName(_openFolder!),
+        LibraryView.playlists => openPlaylist?.name,
+      };
+
+  void setView(LibraryView value) {
+    view = value;
+    setQuery('');
+  }
+
+  void openFolder(String path) {
+    _openFolder = path;
+    setQuery('');
+  }
+
+  void showPlaylist(LocalPlaylist playlist) {
+    openPlaylist = playlist;
+    setQuery('');
+  }
+
+  /// Leaves the open folder or playlist.
+  void goBack() {
+    if (view == LibraryView.playlists) {
+      openPlaylist = null;
+    } else {
+      final roots = _roots;
+      final parent = p.dirname(_openFolder!);
+      final atTop = roots.contains(_openFolder) ||
+          (roots.length == 1 && roots.single == parent);
+      _openFolder = atTop ? null : parent;
+    }
+    setQuery('');
   }
 
   int get unanalyzedCount => tracks.where((t) => !t.hasAnalysis).length;
@@ -95,106 +238,17 @@ class LibraryController extends ChangeNotifier {
     super.dispose();
   }
 
+  static const _iosIo = MethodChannel('sidedeck/audio');
+
   Future<void> restore() async {
     loading = true;
     _emit();
     try {
-      final prefs = await SharedPreferences.getInstance();
-      folderPath = prefs.getString('library_folder');
-      final extra = prefs.getStringList('library_paths') ?? [];
-      if (Platform.isIOS) {
-        final docs = await getApplicationDocumentsDirectory();
-        await scanDirectory(docs.path, persist: false);
-      }
-      if (folderPath != null && folderPath!.isNotEmpty) {
-        await _iosAccess(folderPath!);
-        await scanDirectory(folderPath!, persist: false);
-      }
-      for (final path in extra) {
-        await _addPath(path);
-      }
-    } catch (e) {
-      error = e.toString();
-    }
-    loading = false;
-    _emit();
-  }
-
-  static const _iosIo = MethodChannel('sidedeck/audio');
-
-  Future<void> _iosAccess(String path) async {
-    if (!Platform.isIOS) return;
-    try {
-      await _iosIo.invokeMethod<bool>('accessPath', path);
-    } catch (_) {}
-  }
-
-  /// iOS document-picker paths live in tmp; copy into Documents so they survive.
-  Future<String> _durablePath(String path) async {
-    if (!Platform.isIOS) return path;
-    final docs = await getApplicationDocumentsDirectory();
-    if (p.isWithin(docs.path, path) || p.equals(p.normalize(docs.path), p.normalize(path))) {
-      return path;
-    }
-    final libDir = Directory(p.join(docs.path, 'library'));
-    await libDir.create(recursive: true);
-    var dest = p.join(libDir.path, p.basename(path));
-    if (p.equals(p.normalize(path), p.normalize(dest))) return path;
-    try {
-      if (await File(dest).exists() &&
-          await File(path).length() == await File(dest).length()) {
-        return dest;
-      }
-      if (await File(dest).exists()) {
-        dest = p.join(
-          libDir.path,
-          '${p.basenameWithoutExtension(path)}_${DateTime.now().millisecondsSinceEpoch}${p.extension(path)}',
-        );
-      }
-      await File(path).copy(dest);
-      return dest;
-    } catch (_) {
-      return path;
-    }
-  }
-
-  Future<void> _persist() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (folderPath != null) {
-      await prefs.setString('library_folder', folderPath!);
-    }
-    await prefs.setStringList(
-      'library_paths',
-      [
-        for (final t in tracks)
-          if (folderPath == null || !p.isWithin(folderPath!, t.path)) t.path,
-      ],
-    );
-  }
-
-  Future<void> pickFiles() async {
-    loading = true;
-    error = null;
-    _emit();
-    try {
-      await ensurePermission();
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: nativeAudioPickerExtensions(),
-        allowMultiple: true,
-        withData: false,
-      );
-      if (result == null) {
-        loading = false;
-        _emit();
-        return;
-      }
-      for (final f in result.files) {
-        final path = f.path;
-        if (path == null) continue;
-        await _addPath(await _durablePath(path));
-      }
-      await _persist();
+      // iPhone needs its saved permission to open the folder again.
+      folderPath = Platform.isIOS
+          ? await _iosIo.invokeMethod<String>('restoreFolder')
+          : (await SharedPreferences.getInstance()).getString('library_folder');
+      await _scan();
     } catch (e) {
       error = e.toString();
     }
@@ -208,15 +262,19 @@ class LibraryController extends ChangeNotifier {
     _emit();
     try {
       await ensurePermission();
-      final dir = await FilePicker.platform.getDirectoryPath();
-      if (dir == null) {
-        loading = false;
-        _emit();
-        return;
+      final dir = Platform.isIOS
+          ? await _iosIo.invokeMethod<String>('pickFolder')
+          : await FilePicker.platform.getDirectoryPath();
+      if (dir != null) {
+        folderPath = dir;
+        if (!Platform.isIOS) {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString('library_folder', dir);
+        }
+        _openFolder = null;
+        openPlaylist = null;
+        await _scan();
       }
-      await _iosAccess(dir);
-      folderPath = dir;
-      await scanDirectory(dir);
     } catch (e) {
       error = e.toString();
     }
@@ -224,22 +282,68 @@ class LibraryController extends ChangeNotifier {
     _emit();
   }
 
-  Future<void> scanDirectory(String dirPath, {bool persist = true}) async {
-    final dir = Directory(dirPath);
-    if (!await dir.exists()) return;
-    await for (final entity in dir.list(recursive: true, followLinks: false)) {
-      if (entity is! File) continue;
-      final ext = p.extension(entity.path).toLowerCase();
-      if (isNativeAudioExtension(ext)) {
-        await _addPath(entity.path);
+  /// Fills the library with the songs and playlists of the main folder.
+  Future<void> _scan() async {
+    _scans++;
+    tracks.clear();
+    playlists.clear();
+    final folder = folderPath;
+    _docsPath = null;
+    if (Platform.isIOS) {
+      final docs = (await getApplicationDocumentsDirectory()).path;
+      // The same folder can come with or without /private in front.
+      String plain(String path) => path.replaceFirst(RegExp('^/private/'), '/');
+      final picked = folder == null ? null : plain(folder);
+      if (picked == null || (picked != plain(docs) && !p.isWithin(plain(docs), picked))) {
+        _docsPath = docs;
       }
     }
-    if (persist) await _persist();
-    _emit();
+
+    final m3uFiles = <File>[];
+    for (final root in [folder, _docsPath]) {
+      if (root == null || !await Directory(root).exists()) continue;
+      await for (final entity in Directory(root).list(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        final ext = p.extension(entity.path).toLowerCase();
+        if (isNativeAudioExtension(ext)) {
+          await _addPath(entity.path);
+        } else if (ext == '.m3u' || ext == '.m3u8') {
+          m3uFiles.add(entity);
+        }
+      }
+    }
+
+    // Playlists made on a computer may not match upper and lower case.
+    final byPath = {for (final t in tracks) t.path.toLowerCase(): t.path};
+    for (final file in m3uFiles) {
+      final listed = parseM3u(await file.readAsBytes(), p.dirname(file.path));
+      playlists.add(LocalPlaylist(
+        path: file.path,
+        songs: {for (final path in listed) ?byPath[path.toLowerCase()]},
+      ));
+    }
+    playlists.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    unawaited(_readDurations());
+  }
+
+  /// Opening every song to get its length is slow in a big library, so the
+  /// list shows first and lengths fill in.
+  Future<void> _readDurations() async {
+    const batch = 50;
+    final scan = _scans;
+    for (var i = 0; i < tracks.length; i += batch) {
+      final seconds = await fileDurationsOffUi(
+        [for (final t in tracks.skip(i).take(batch)) t.path],
+      );
+      if (_disposed || scan != _scans) return;
+      for (var j = 0; j < seconds.length; j++) {
+        tracks[i + j] = tracks[i + j].copyWith(durationMs: (seconds[j] * 1000).round());
+      }
+      _emit();
+    }
   }
 
   Future<void> _addPath(String path) async {
-    if (tracks.any((t) => t.path == path)) return;
     final name = p.basenameWithoutExtension(path);
     final parsed = splitTitleArtist(name);
     double? bpm;
@@ -260,7 +364,6 @@ class LibraryController extends ChangeNotifier {
       path: path,
       title: parsed.title,
       artist: parsed.artist,
-      durationMs: (fileDurationSec(path) * 1000).round(),
       bpm: bpm,
       key: key,
     ));

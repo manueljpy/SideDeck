@@ -192,12 +192,16 @@ class SubsonicClient {
     if (!await cacheDir.exists()) {
       await cacheDir.create(recursive: true);
     }
+    return p.join(cacheDir.path, cacheFileName(track));
+  }
+
+  static String cacheFileName(SubsonicTrack track) {
     final safe = track.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
     final suffix = track.suffix.toLowerCase();
     final ext = isNativeAudioExtension(suffix)
         ? (suffix == 'wave' ? 'wav' : suffix)
         : 'mp3';
-    return p.join(cacheDir.path, '$safe.$ext');
+    return '$safe.$ext';
   }
 
   Future<String?> cachedPathIfPresent(SubsonicTrack track) async {
