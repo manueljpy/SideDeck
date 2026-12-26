@@ -192,17 +192,21 @@ class _PdbReader {
   }
 }
 
-/// rekordbox shows keys as `8A` or as `Am`, depending on its settings.
+/// rekordbox shows keys as `8A` or as `Am`, depending on its settings. Keys
+/// written by other programs can also be in Open Key, like `1m`.
 int parseRekordboxKey(String name) {
-  final camelot = RegExp(r'^(\d{1,2})([ABab])$').firstMatch(name.trim());
-  if (camelot != null) {
-    final number = int.parse(camelot[1]!);
+  final wheel = RegExp(r'^(\d{1,2})([ABDMabdm])$').firstMatch(name.trim());
+  if (wheel != null) {
+    final number = int.parse(wheel[1]!);
     if (number < 1 || number > 12) return -1;
-    // 8B is C major, and each step up the wheel is a fifth.
-    final major = (number - 8) * 7 % 12;
-    return camelot[2]!.toUpperCase() == 'B' ? major : 12 + (major + 9) % 12;
+    final letter = wheel[2]!.toUpperCase();
+    // C major is 8B in Camelot and 1d in Open Key, and each step up the wheel
+    // is a fifth.
+    final cMajor = 'AB'.contains(letter) ? 8 : 1;
+    final major = (number - cMajor) * 7 % 12;
+    return 'BD'.contains(letter) ? major : 12 + (major + 9) % 12;
   }
-  final classic = RegExp(r'^([A-G])([#♯b♭]?)(m?)').firstMatch(name.trim());
+  final classic = RegExp(r'^([A-G])([#♯b♭]?)\s*(m(?!aj))?').firstMatch(name.trim());
   if (classic == null) return -1;
   var root = const {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}[classic[1]]!;
   if ('#♯'.contains(classic[2]!) && classic[2]!.isNotEmpty) root++;
