@@ -45,6 +45,9 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   /// Tapped song (local path or remote id). Its buttons say Load A / Load B.
   String? _tappedSong;
 
+  /// Rekordbox song being loaded and its deck.
+  (String, int)? _copying;
+
   @override
   void initState() {
     super.initState();
@@ -272,19 +275,18 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   }
 
   Future<void> _loadLocal(LibraryTrack t, int deck) async {
-    final ok = await widget.dj.loadFile(
-      deck,
-      t.path,
-      title: t.title,
-      artist: t.artist,
-    );
-    if (ok) {
-      widget.library.upsertAnalysis(
-        t.path,
-        bpm: widget.dj.deck(deck).bpm,
-        key: widget.dj.deck(deck).key,
+    // Rekordbox songs may have to be copied to the phone first.
+    if (t.rekordbox != null) setState(() => _copying = (t.path, deck));
+    try {
+      final ok = await widget.library.load(widget.dj, deck, t);
+      if (ok && mounted) Navigator.pop(context);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not read ${t.title}. Is its drive still plugged in?')),
       );
-      if (mounted) Navigator.pop(context);
+    } finally {
+      if (mounted) setState(() => _copying = null);
     }
   }
 
@@ -361,7 +363,7 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
                     else
                       PopupMenuButton<String>(
                         tooltip: 'Analyze BPM / grid',
-                        enabled: lib.tracks.isNotEmpty,
+                        enabled: lib.canAnalyze,
                         padding: EdgeInsets.zero,
                         icon: const Icon(Icons.graphic_eq, size: 22),
                         onSelected: (v) async {
@@ -606,8 +608,8 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
   Widget _songRow({
     required String id,
     required bool busyThis,
-    required String analyzeTooltip,
-    required VoidCallback? onAnalyze,
+    String? analyzeTooltip,
+    VoidCallback? onAnalyze,
     required String title,
     required String artist,
     String? status,
@@ -630,6 +632,8 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
                       padding: EdgeInsets.all(6),
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
+                  : analyzeTooltip == null
+                  ? null
                   : IconButton(
                       tooltip: analyzeTooltip,
                       visualDensity: VisualDensity.compact,
@@ -691,10 +695,11 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
                 style: const TextStyle(fontWeight: FontWeight.w700),
               ),
             ),
-            Text(
-              _countText(songCount),
-              style: const TextStyle(color: SideDeckTheme.muted, fontSize: 12),
-            ),
+            if (lib.view != LibraryView.playlists || !lib.openPlaylist!.isFolder)
+              Text(
+                _countText(songCount),
+                style: const TextStyle(color: SideDeckTheme.muted, fontSize: 12),
+              ),
           ],
         ],
       ),
@@ -718,7 +723,13 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
 
   String _emptyText(LibraryController lib) {
     if (lib.query.trim().isNotEmpty) return 'No matches.';
+    if (lib.folderMissing) {
+      return 'Your music folder is not available. If it is on a USB drive, plug it in,\n'
+          'wait a moment and open the library again.'
+          '${Platform.isAndroid ? '\n\nUSB drives need to be prepared with rekordbox.' : ''}';
+    }
     if (lib.view == LibraryView.playlists) {
+      if (lib.openPlaylist?.isFolder ?? false) return 'No playlists in this folder.';
       if (lib.openPlaylist != null) {
         return 'None of the songs in this playlist are in your music folder.';
       }
@@ -738,10 +749,14 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
       if (lib.view == LibraryView.folders)
         for (final folder in lib.filteredFolders)
           _localRow(Icons.folder, lib.folderName(folder), null, () => lib.openFolder(folder)),
-      if (lib.view == LibraryView.playlists && lib.openPlaylist == null)
+      if (lib.view == LibraryView.playlists)
         for (final pl in lib.filteredPlaylists)
-          _localRow(Icons.queue_music, pl.name, _countText(pl.songs.length),
-              () => lib.showPlaylist(pl)),
+          _localRow(
+            pl.isFolder ? Icons.folder : Icons.queue_music,
+            pl.name,
+            pl.isFolder ? null : _countText(pl.songs.length),
+            () => lib.showPlaylist(pl),
+          ),
     ];
     if (rows.isEmpty && tracks.isEmpty) {
       return Center(
@@ -763,13 +778,17 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
         if (i < rows.length) return rows[i];
         final t = tracks[i - rows.length];
         final analyzingThis = lib.analyzingPath == t.path;
-        final loadingThis = widget.dj.loadingPath == t.path;
-        final busy = lib.analyzing || widget.dj.loadingDeck != null;
-        bool isSong(String path) => path == t.path;
+        final fromRekordbox = t.rekordbox != null;
+        final busy = lib.analyzing || widget.dj.loadingDeck != null || _copying != null;
+        bool loadingOn(int deck) =>
+            _copying == (t.path, deck) ||
+            widget.dj.loadingPath == t.path && widget.dj.loadingDeck == deck;
         return _songRow(
           id: t.path,
           busyThis: analyzingThis,
-          analyzeTooltip: t.hasAnalysis
+          analyzeTooltip: fromRekordbox
+              ? null
+              : t.hasAnalysis
               ? 'Re-analyze BPM / grid'
               : 'Analyze BPM / key',
           onAnalyze: busy ? null : () => _analyzeLocal(t),
@@ -779,9 +798,9 @@ class _LibraryOverlayState extends State<LibraryOverlay> {
           key: t.key,
           durationSec: t.durationMs / 1000.0,
           actions: [
-            _deckBtn(0, t.path, isSong, busy ? null : () => _loadLocal(t, 0), loadingThis && widget.dj.loadingDeck == 0),
+            _deckBtn(0, t.path, t.isLoadedFrom, busy ? null : () => _loadLocal(t, 0), loadingOn(0)),
             const SizedBox(width: 8),
-            _deckBtn(1, t.path, isSong, busy ? null : () => _loadLocal(t, 1), loadingThis && widget.dj.loadingDeck == 1),
+            _deckBtn(1, t.path, t.isLoadedFrom, busy ? null : () => _loadLocal(t, 1), loadingOn(1)),
           ],
         );
       },
