@@ -150,6 +150,7 @@ class _HomePageState extends State<HomePage> {
     final dj = _dj;
     final library = _library;
     if (dj == null || library == null) return;
+    library.retryMissing();
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,

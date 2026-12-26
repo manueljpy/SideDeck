@@ -27,13 +27,6 @@ require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelpe
 
 flutter_ios_podfile_setup
 
-# file_picker (8.x): compile out Photos / Music gallery code so App Store does not
-# demand NSPhotoLibraryUsageDescription / NSAppleMusicUsageDescription. SideDeck
-# only uses the document picker (FileType.custom + folders). Keep PICKER_DOCUMENT.
-# See: https://github.com/miguelpruivo/flutter_file_picker (CHANGELOG 4.6.0)
-Pod::PICKER_MEDIA = false
-Pod::PICKER_AUDIO = false
-
 target 'Runner' do
   use_frameworks!
 

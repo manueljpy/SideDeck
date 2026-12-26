@@ -1,6 +1,7 @@
 package es.manifold.sidedeck
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
@@ -17,6 +18,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     private var usbHotplug: UsbHotplug? = null
+    private val musicFolder = MusicFolder(this)
     private val mainHandler = Handler(Looper.getMainLooper())
     // startAndVerify() can sleep; keep that off the Flutter/UI thread.
     private val usbExecutor = Executors.newSingleThreadExecutor { r ->
@@ -67,7 +69,7 @@ class MainActivity : FlutterActivity() {
                             mainHandler.post { result.success(null) }
                         }
                     }
-                    else -> result.notImplemented()
+                    else -> if (!musicFolder.handle(call, result)) result.notImplemented()
                 }
             }
         val hotplug = UsbHotplug(this)
@@ -85,7 +87,15 @@ class MainActivity : FlutterActivity() {
         EventChannel(messenger, "sidedeck/usb").setStreamHandler(hotplug)
     }
 
+    @Deprecated("FlutterActivity has no newer way to get an activity result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (musicFolder.onActivityResult(requestCode, resultCode, data)) return
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onDestroy() {
+        musicFolder.stop()
         UsbPlayer.setUnexpectedStopListener(null)
         usbHotplug?.stop()
         usbHotplug = null
