@@ -1,0 +1,2 @@
+- Open folders exported by rekordbox, from a USB drive, SD card or your phone
+- See your rekordbox songs, folders and playlists, with their BPM, key and beatgrid
